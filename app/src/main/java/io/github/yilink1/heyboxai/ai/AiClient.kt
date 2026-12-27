@@ -2,6 +2,7 @@ package io.github.yilink1.heyboxai.ai
 
 import com.google.gson.Gson
 import com.google.gson.JsonObject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -10,130 +11,143 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
 import java.io.BufferedReader
 import java.io.IOException
 import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class AiClient(
     private val baseUrl: String,
-    private val apiKey: String,
-    private val model: String
+    apiKey: String,
+    model: String,
+    private val httpClient: OkHttpClient = defaultClient,
+    private val testHttpClient: OkHttpClient = defaultTestClient
 ) {
+    private val trimmedApiKey: String = apiKey.trim()
+    private val trimmedModel: String = model.trim()
+
     companion object {
         // 共享连接池，避免每次请求都新建 OkHttpClient（宿主进程内长期运行）
-        private val client = OkHttpClient.Builder()
+        private val defaultClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)  // 推理模型首 token 可能很慢，放宽至 120s
+            .readTimeout(120, TimeUnit.SECONDS) // 推理模型首 token 可能较慢
             .writeTimeout(30, TimeUnit.SECONDS)
             .build()
 
-        // 复用连接池，仅收紧测试连接的读取超时，避免测试卡死干等 120s
-        private val testClient = client.newBuilder()
+        // 复用连接池，收紧测试与拉取模型列表的读取超时
+        private val defaultTestClient = defaultClient.newBuilder()
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
 
         private val JSON = "application/json; charset=utf-8".toMediaType()
+        private val gson = Gson()
+        private const val MAX_JSON_BODY_BYTES = 4 * 1024 * 1024L
+        private const val MAX_ERROR_BODY_BYTES = 256 * 1024L
 
-        /** 把网络层 / 解析层异常翻成用户看得懂的中文，避免把 "Unable to resolve host ..." 原样展示 */
-        fun friendlyError(e: Throwable): String = when {
-            e is java.net.SocketTimeoutException -> "连接超时，请检查网络或代理"
-            e is java.net.UnknownHostException -> "无法解析接口域名，请检查网址与网络"
-            e is javax.net.ssl.SSLException -> "安全连接失败，请检查系统时间或代理证书"
-            e is java.net.ConnectException -> "无法连接到服务器，请检查接口地址"
-            e is IllegalArgumentException -> "接口地址或 API Key 格式不正确"
-            e is java.io.InterruptedIOException || e.message == "Canceled" || e.message == "Socket closed" -> "连接已中断"
-            else -> e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+        fun friendlyError(e: Throwable): String = AiErrorFormatter.friendlyError(e)
+        fun resolveChatEndpoint(rawBaseUrl: String): String = AiUrlNormalizer.resolveChatEndpoint(rawBaseUrl)
+        fun resolveModelsEndpoint(rawBaseUrl: String): String = AiUrlNormalizer.resolveModelsEndpoint(rawBaseUrl)
+
+        private fun readBodyBounded(body: ResponseBody?, maxBytes: Long): String {
+            if (body == null) return ""
+            return runCatching {
+                val source = body.source()
+                source.request(maxBytes)
+                val buf = source.buffer
+                val count = minOf(buf.size, maxBytes)
+                buf.copy().readString(count, Charsets.UTF_8)
+            }.getOrDefault("")
         }
 
-        /** 从错误响应体里取出服务商给的原因（OpenAI 兼容格式 error.message），截断防止刷屏 */
-        private fun extractErrorDetail(body: String?): String {
-            if (body.isNullOrBlank()) return ""
-            return try {
-                val obj = com.google.gson.JsonParser.parseString(body).asJsonObject
-                val err = obj.get("error")
-                val msg = when {
-                    err == null || err.isJsonNull -> obj.get("message")?.asString
-                    err.isJsonObject -> err.asJsonObject.get("message")?.asString
-                    else -> err.asString
-                }
-                (msg ?: "").trim().take(160)
-            } catch (ignored: Exception) {
-                ""
-            }
+        private fun looksLikeStreamOptionsRejected(code: Int, errBody: String?): Boolean {
+            if (code != 400) return false
+            if (errBody.isNullOrBlank()) return true
+            return errBody.contains("stream_options", ignoreCase = true) ||
+                errBody.contains("include_usage", ignoreCase = true) ||
+                errBody.contains("extra_forbidden", ignoreCase = true) ||
+                errBody.contains("additional properties", ignoreCase = true)
         }
 
-        private fun describeHttpError(code: Int, body: String?): String {
-            val base = when (code) {
-                400 -> "请求被服务商拒绝，可能是上下文过长或参数不兼容"
-                401 -> "API Key 无效或未授权"
-                402 -> "账户余额不足"
-                403 -> "无权访问此模型或服务受限"
-                404 -> "模型名称不存在或接口地址错误"
-                413 -> "内容过长，请缩小分析范围"
-                429 -> "请求过于频繁或额度已用尽"
-                in 500..599 -> "AI 服务端暂时异常"
-                else -> "API 请求失败"
-            }
-            val detail = extractErrorDetail(body)
-            return if (detail.isNotEmpty()) "$base ($code)：$detail" else "$base ($code)"
+        private fun looksLikeContextLengthError(errBody: String?): Boolean {
+            if (errBody.isNullOrBlank()) return false
+            return errBody.contains("context_length", ignoreCase = true) ||
+                errBody.contains("maximum context", ignoreCase = true) ||
+                errBody.contains("too many tokens", ignoreCase = true) ||
+                errBody.contains("token limit", ignoreCase = true)
+        }
+
+        private fun looksLikeModelNotFoundError(errBody: String?): Boolean {
+            if (errBody.isNullOrBlank()) return false
+            return errBody.contains("model_not_found", ignoreCase = true) ||
+                errBody.contains("model does not exist", ignoreCase = true) ||
+                errBody.contains("unknown model", ignoreCase = true)
         }
     }
 
-    private val gson = Gson()
+    data class Message(
+        val role: String,
+        val content: String
+    )
 
-    data class Message(val role: String, val content: String)
     data class TestResult(val success: Boolean, val message: String, val latencyMs: Long = 0)
 
-    private fun normalizeBaseUrl(): String {
-        var url = baseUrl.trim()
-        if (url.isNotBlank() &&
-            !url.startsWith("http://", ignoreCase = true) &&
-            !url.startsWith("https://", ignoreCase = true)
-        ) {
-            url = "https://$url"
+    private val activeCallRef = AtomicReference<Call?>(null)
+
+    private fun Request.Builder.applyAuthHeader(): Request.Builder {
+        if (trimmedApiKey.isNotEmpty()) {
+            addHeader("Authorization", "Bearer $trimmedApiKey")
         }
-        // 兼容用户直接粘贴完整端点的情况
-        url = url.removeSuffix("/").removeSuffix("/chat/completions").removeSuffix("/")
-        return "$url/"
+        return this
     }
 
     /**
      * 测试连通性：与真实对话保持一致（不传 max_tokens，走 stream=true），
      * 读到首个有效输出/思考 chunk 即刻断连返回成功，兼容推理模型与各类中转站；
-     * 没填模型时退化为 GET /models。
+     * 没填模型时退化为 GET /models 并校验 OpenAI JSON 响应格式。
      */
     suspend fun testConnection(): TestResult = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
-        val useStreamChat = model.isNotBlank()
+        val useStreamChat = trimmedModel.isNotBlank()
         val request = try {
+            val endpoint = if (useStreamChat) {
+                resolveChatEndpoint(baseUrl)
+            } else {
+                resolveModelsEndpoint(baseUrl)
+            }
+            if (endpoint.isBlank()) {
+                return@withContext TestResult(false, "请先填写有效的接口地址", 0)
+            }
             if (useStreamChat) {
-                val body = mapOf(
-                    "model" to model,
-                    "messages" to listOf(mapOf("role" to "user", "content" to "hi")),
-                    "stream" to true
+                val payload = AiPayloadBuilder.buildChatRequestBody(
+                    model = trimmedModel,
+                    messages = listOf(AiPayloadBuilder.ChatMessageInput("user", "hi")),
+                    stream = true,
+                    includeUsage = false
                 )
                 Request.Builder()
-                    .url("${normalizeBaseUrl()}chat/completions")
-                    .addHeader("Authorization", "Bearer $apiKey")
-                    .post(gson.toJson(body).toRequestBody(JSON))
+                    .url(endpoint)
+                    .applyAuthHeader()
+                    .post(payload.toRequestBody(JSON))
                     .build()
             } else {
                 Request.Builder()
-                    .url("${normalizeBaseUrl()}models")
-                    .addHeader("Authorization", "Bearer $apiKey")
+                    .url(endpoint)
+                    .applyAuthHeader()
                     .get()
                     .build()
             }
         } catch (e: Exception) {
-            return@withContext TestResult(false, "网络错误: ${friendlyError(e)}", System.currentTimeMillis() - start)
+            return@withContext TestResult(false, friendlyError(e), System.currentTimeMillis() - start)
         }
 
-        val call = testClient.newCall(request)
+        val call = testHttpClient.newCall(request)
         val handle = currentCoroutineContext()[Job]?.invokeOnCompletion {
             runCatching { call.cancel() }
         }
@@ -141,10 +155,26 @@ class AiClient(
             call.execute().use { response ->
                 val headerLatency = System.currentTimeMillis() - start
                 if (!response.isSuccessful) {
-                    val errBody = runCatching { response.body?.string() }.getOrNull()
-                    return@withContext TestResult(false, describeHttpError(response.code, errBody), headerLatency)
+                    val errBody = readBodyBounded(response.body, MAX_ERROR_BODY_BYTES)
+                    return@withContext TestResult(
+                        false,
+                        AiErrorFormatter.describeHttpError(response.code, errBody),
+                        headerLatency
+                    )
                 }
                 if (!useStreamChat) {
+                    val raw = readBodyBounded(response.body, MAX_JSON_BODY_BYTES)
+                    val json = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull()
+                    val dataArr = json?.get("data")?.takeIf { it.isJsonArray }
+                    if (dataArr == null) {
+                        val detail = AiErrorFormatter.extractErrorDetail(raw)
+                        val msg = if (detail.isNotEmpty()) {
+                            "API 返回错误：$detail"
+                        } else {
+                            "接口返回非标准模型列表格式，请检查接口地址"
+                        }
+                        return@withContext TestResult(false, msg, headerLatency)
+                    }
                     return@withContext TestResult(true, "连接成功 (响应延迟: ${headerLatency}ms)", headerLatency)
                 }
 
@@ -152,237 +182,207 @@ class AiClient(
                     ?: return@withContext TestResult(false, "服务商返回空响应，请检查接口地址", headerLatency)
 
                 val reader = BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8))
-                var line: String?
-                var sawSse = false
-                var sawValidChoice = false
-                val nonSse = StringBuilder()
-
-                while (reader.readLine().also { line = it } != null) {
-                    currentCoroutineContext().ensureActive()
-                    val l = line?.trim() ?: continue
-                    if (l.isEmpty() || l.startsWith(":")) continue
-
-                    if (!l.startsWith("data:")) {
-                        if (!sawSse && nonSse.length < 65_536) nonSse.append(l)
-                        continue
-                    }
-
-                    sawSse = true
-                    val data = l.removePrefix("data:").trim()
-                    if (data == "[DONE]") break
-                    if (data.isEmpty()) continue
-
-                    val json = runCatching { gson.fromJson(data, JsonObject::class.java) }.getOrNull() ?: continue
-                    val err = json.get("error")
-                    if (err != null && !err.isJsonNull) {
-                        val detail = extractErrorDetail(data).ifBlank { err.toString().take(160) }
-                        runCatching { call.cancel() }
-                        return@withContext TestResult(false, "API 返回错误：$detail", System.currentTimeMillis() - start)
-                    }
-
-                    val choices = json.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
-                    if (choices != null && choices.size() > 0) {
-                        sawValidChoice = true
-                        val choice0 = choices[0]?.takeIf { it.isJsonObject }?.asJsonObject
-                        val delta = choice0?.get("delta")?.takeIf { it.isJsonObject }?.asJsonObject
-                        val hasToken = delta != null && listOf("content", "reasoning_content", "reasoning").any { k ->
-                            val v = delta.get(k)
-                            v != null && !v.isJsonNull && v.isJsonPrimitive && v.asString.isNotEmpty()
-                        }
-                        val finishReason = choice0?.get("finish_reason")?.let { !it.isJsonNull } == true
-                        if (hasToken || finishReason) {
-                            val firstTokenLatency = System.currentTimeMillis() - start
-                            runCatching { call.cancel() }
-                            return@withContext TestResult(true, "连接成功 (响应延迟: ${firstTokenLatency}ms)", firstTokenLatency)
+                try {
+                    SseStreamParser.parseSuspend(
+                        reader = reader,
+                        onCheckCancelled = { currentCoroutineContext().ensureActive() }
+                    ) { ev ->
+                        when (ev) {
+                            is StreamEvent.ContentDelta,
+                            is StreamEvent.ReasoningDelta,
+                            is StreamEvent.Finish -> {
+                                runCatching { call.cancel() }
+                                throw EarlySuccessSignal()
+                            }
+                            is StreamEvent.Usage,
+                            is StreamEvent.Notice -> Unit
                         }
                     }
+                } catch (_: EarlySuccessSignal) {
+                    val firstTokenLatency = System.currentTimeMillis() - start
+                    return@withContext TestResult(true, "连接成功 (响应延迟: ${firstTokenLatency}ms)", firstTokenLatency)
                 }
 
                 val latency = System.currentTimeMillis() - start
-                if (sawSse) {
-                    return@withContext if (sawValidChoice) {
-                        TestResult(true, "连接成功 (响应延迟: ${latency}ms)", latency)
-                    } else {
-                        TestResult(false, "服务商未返回有效响应，请检查模型名称或中转站配置", latency)
-                    }
-                }
-
-                // 兼容忽略 stream=true 直接返回整包 JSON 的服务商
-                if (nonSse.isNotEmpty()) {
-                    val raw = nonSse.toString()
-                    val json = runCatching { gson.fromJson(raw, JsonObject::class.java) }.getOrNull()
-                    val err = json?.get("error")
-                    if (err != null && !err.isJsonNull) {
-                        val detail = extractErrorDetail(raw).ifBlank { err.toString().take(160) }
-                        return@withContext TestResult(false, "API 返回错误：$detail", latency)
-                    }
-                    val choices = json?.get("choices")?.takeIf { it.isJsonArray }?.asJsonArray
-                    if (choices != null && choices.size() > 0) {
-                        return@withContext TestResult(true, "连接成功 (响应延迟: ${latency}ms)", latency)
-                    }
-                    val detail = extractErrorDetail(raw)
-                    val msg = if (detail.isNotEmpty()) "API 返回错误：$detail" else "服务商返回格式不兼容（非 OpenAI 格式）"
-                    return@withContext TestResult(false, msg, latency)
-                }
-
-                TestResult(false, "服务商返回空响应，请检查接口地址", latency)
+                TestResult(false, "服务商未返回有效响应，请检查模型名称或中转站配置", latency)
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
+        } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             val latency = System.currentTimeMillis() - start
-            TestResult(false, "网络错误: ${friendlyError(e)}", latency)
+            TestResult(false, friendlyError(e), latency)
         } finally {
             handle?.dispose()
         }
     }
 
+    private class EarlySuccessSignal : RuntimeException()
+
     /**
-     * 自动拉取当前供应商支持的模型列表
+     * 自动拉取当前供应商支持的模型列表（带协程取消断网与超时保护）。
      */
     suspend fun fetchModels(): Result<List<String>> = withContext(Dispatchers.IO) {
-        try {
-            val endpoint = "${normalizeBaseUrl()}models"
-            val request = Request.Builder()
+        val endpoint = resolveModelsEndpoint(baseUrl)
+        if (endpoint.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("请先填写有效的接口地址"))
+        }
+        val request = try {
+            Request.Builder()
                 .url(endpoint)
-                .addHeader("Authorization", "Bearer $apiKey")
+                .applyAuthHeader()
                 .get()
                 .build()
-
-            client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    val errBody = runCatching { response.body?.string() }.getOrNull()
-                    return@withContext Result.failure(Exception(describeHttpError(response.code, errBody)))
-                }
-
-                val body = response.body?.string() ?: return@withContext Result.failure(Exception("响应为空"))
-                val json = gson.fromJson(body, JsonObject::class.java)
-                val dataArray = json.getAsJsonArray("data") ?: return@withContext Result.failure(Exception("服务商返回的数据格式不兼容"))
-
-                val list = mutableListOf<String>()
-                for (elem in dataArray) {
-                    if (elem.isJsonObject) {
-                        val id = elem.asJsonObject.get("id")?.asString
-                        if (!id.isNullOrBlank()) {
-                            list.add(id)
-                        }
-                    }
-                }
-                list.sort()
-                Result.success(list)
-            }
         } catch (e: Exception) {
-            Result.failure(e)
+            return@withContext Result.failure(IOException(friendlyError(e), e))
         }
-    }
 
-    @Volatile
-    private var activeCall: okhttp3.Call? = null
-
-    /**
-     * 强行立即切断底层 TCP Socket / HTTP 连接（0ms 立即断网停生成）
-     */
-    fun cancelActiveCall() {
-        try {
-            activeCall?.cancel()
-        } catch (ignored: Throwable) {}
-    }
-
-    /**
-     * 发送聊天流式请求，逐段返回 AI 内容。
-     * 协程被取消时会主动 cancel 底层 HTTP 调用，立即断开连接停止计费。
-     */
-    fun chatStream(messages: List<Message>): Flow<String> = flow {
-        val endpoint = "${normalizeBaseUrl()}chat/completions"
-
-        val bodyMap = mapOf(
-            "model" to model,
-            "messages" to messages,
-            "stream" to true
-        )
-        val request = Request.Builder()
-            .url(endpoint)
-            .addHeader("Authorization", "Bearer $apiKey")
-            .post(gson.toJson(bodyMap).toRequestBody(JSON))
-            .build()
-
-        val call = client.newCall(request)
-        activeCall = call
+        val call = testHttpClient.newCall(request)
         val handle = currentCoroutineContext()[Job]?.invokeOnCompletion {
-            try { call.cancel() } catch (ignored: Throwable) {}
+            runCatching { call.cancel() }
         }
         try {
             call.execute().use { response ->
+                currentCoroutineContext().ensureActive()
                 if (!response.isSuccessful) {
-                    val code = response.code
-                    val humanError = describeHttpError(code, runCatching { response.body?.string() }.getOrNull())
-                    throw IOException(humanError)
+                    val errBody = readBodyBounded(response.body, MAX_ERROR_BODY_BYTES)
+                    return@withContext Result.failure(
+                        IOException(AiErrorFormatter.describeHttpError(response.code, errBody))
+                    )
                 }
 
-                val bodyStream = response.body?.byteStream()
-                    ?: throw IOException("响应流为空")
-
-                val reader = BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8))
-                var line: String?
-                var sawSse = false
-                val nonSse = StringBuilder()  // 供应商忽略 stream 参数返回整包 JSON 时的兜底缓冲
-                while (reader.readLine().also { line = it } != null) {
-                    currentCoroutineContext().ensureActive()
-                    val l = line?.trim() ?: continue
-                    // 部分供应商返回 "data:{...}"（冒号后无空格）
-                    if (!l.startsWith("data:")) {
-                        if (!sawSse && nonSse.length < 1_000_000) nonSse.append(l)
-                        continue
+                val body = readBodyBounded(response.body, MAX_JSON_BODY_BYTES)
+                if (body.isBlank()) {
+                    return@withContext Result.failure(IOException("服务商返回空响应"))
+                }
+                val json = runCatching { gson.fromJson(body, JsonObject::class.java) }.getOrNull()
+                val dataArray = json?.get("data")?.takeIf { it.isJsonArray }?.asJsonArray
+                if (dataArray == null) {
+                    val detail = AiErrorFormatter.extractErrorDetail(body)
+                    val msg = if (detail.isNotEmpty()) {
+                        "API 返回错误：$detail"
+                    } else if (body.trimStart().startsWith("<!DOCTYPE", true) || body.trimStart().startsWith("<html", true)) {
+                        "服务商返回网页而非 JSON 接口响应，请检查接口地址"
+                    } else {
+                        "服务商返回的模型列表格式不兼容"
                     }
-                    sawSse = true
-                    val data = l.removePrefix("data:").trim()
-                    if (data == "[DONE]") break
-                    if (data.isEmpty()) continue
+                    return@withContext Result.failure(IOException(msg))
+                }
 
-                    var piece: String? = null
-                    var apiError: String? = null
-                    try {
-                        val json = gson.fromJson(data, JsonObject::class.java)
-                        val err = json.get("error")
-                        if (err != null && !err.isJsonNull) {
-                            apiError = err.toString()
-                        } else {
-                            val choices = json.getAsJsonArray("choices")
-                            if (choices != null && choices.size() > 0) {
-                                val delta = choices[0].asJsonObject.getAsJsonObject("delta")
-                                val c = delta?.get("content")
-                                // 推理模型会先吐 reasoning_content、content 为 null，这里只取正文
-                                if (c != null && !c.isJsonNull) piece = c.asString
+                val list = mutableListOf<String>()
+                for (elem in dataArray) {
+                    if (elem != null && elem.isJsonObject) {
+                        val idElem = elem.asJsonObject.get("id")
+                        if (idElem != null && !idElem.isJsonNull && idElem.isJsonPrimitive) {
+                            val id = idElem.asString.trim()
+                            if (id.isNotBlank()) list.add(id)
+                        }
+                    }
+                }
+                Result.success(list.distinct().sorted())
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Result.failure(IOException(friendlyError(e), e))
+        } finally {
+            handle?.dispose()
+        }
+    }
+
+    /**
+     * 立即切断底层活跃 HTTP 连接。
+     */
+    fun cancelActiveCall() {
+        runCatching { activeCallRef.get()?.cancel() }
+    }
+
+    /**
+     * 富事件流式聊天接口：支持推理思考增量、正文增量、真实 Token 用量与多模态图片消息。
+     * - 老旧中转站不识别 `stream_options` 返回 400 时自动去掉该字段重试；
+     * - 附带图片但模型不支持 Vision 或外链图片无法拉取（400/422）时，自动降级为纯文本重试并通知调用方。
+     */
+    fun chatStreamEvents(
+        messages: List<AiPayloadBuilder.ChatMessageInput>,
+        requestUsage: Boolean = true
+    ): Flow<StreamEvent> = flow {
+        val endpoint = resolveChatEndpoint(baseUrl)
+        if (endpoint.isBlank()) throw IllegalArgumentException("接口地址为空")
+
+        var tryIncludeUsage = requestUsage
+        var currentMessages = messages
+        var hasImages = currentMessages.any { it.role == "user" && it.imageUrls.any(AiPayloadBuilder::isValidImageUrl) }
+
+        while (true) {
+            val payload = AiPayloadBuilder.buildChatRequestBody(
+                model = trimmedModel,
+                messages = currentMessages,
+                stream = true,
+                includeUsage = tryIncludeUsage
+            )
+            val request = Request.Builder()
+                .url(endpoint)
+                .applyAuthHeader()
+                .post(payload.toRequestBody(JSON))
+                .build()
+
+            val call = httpClient.newCall(request)
+            activeCallRef.set(call)
+            val handle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+                runCatching { call.cancel() }
+            }
+
+            var retryWithoutUsage = false
+            var retryWithoutImages = false
+            try {
+                call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val errBody = readBodyBounded(response.body, MAX_ERROR_BODY_BYTES)
+                        when {
+                            tryIncludeUsage && looksLikeStreamOptionsRejected(response.code, errBody) -> {
+                                retryWithoutUsage = true
+                            }
+                            hasImages &&
+                                (response.code == 400 || response.code == 422) &&
+                                !looksLikeContextLengthError(errBody) &&
+                                !looksLikeModelNotFoundError(errBody) -> {
+                                retryWithoutImages = true
+                            }
+                            else -> {
+                                throw IOException(AiErrorFormatter.describeHttpError(response.code, errBody))
                             }
                         }
-                    } catch (ignored: Exception) {
-                    }
-                    if (apiError != null) throw IOException("API 返回错误: $apiError")
-                    if (!piece.isNullOrEmpty()) emit(piece)
-                }
-
-                if (!sawSse && nonSse.isNotEmpty()) {
-                    var whole: String? = null
-                    var apiError: String? = null
-                    try {
-                        val json = gson.fromJson(nonSse.toString(), JsonObject::class.java)
-                        val err = json.get("error")
-                        if (err != null && !err.isJsonNull) {
-                            apiError = err.toString()
-                        } else {
-                            val msg = json.getAsJsonArray("choices")?.get(0)?.asJsonObject?.getAsJsonObject("message")
-                            val c = msg?.get("content")
-                            if (c != null && !c.isJsonNull) whole = c.asString
+                    } else {
+                        val bodyStream = response.body?.byteStream()
+                            ?: throw IOException("响应流为空")
+                        val reader = BufferedReader(InputStreamReader(bodyStream, Charsets.UTF_8))
+                        SseStreamParser.parseSuspend(
+                            reader = reader,
+                            onCheckCancelled = { currentCoroutineContext().ensureActive() }
+                        ) { ev ->
+                            emit(ev)
                         }
-                    } catch (ignored: Exception) {
                     }
-                    if (apiError != null) throw IOException("API 返回错误: $apiError")
-                    if (!whole.isNullOrEmpty()) emit(whole)
                 }
+            } finally {
+                activeCallRef.compareAndSet(call, null)
+                handle?.dispose()
             }
-        } finally {
-            activeCall = null
-            handle?.dispose()
+
+            if (retryWithoutUsage) {
+                tryIncludeUsage = false
+                continue
+            }
+            if (retryWithoutImages) {
+                hasImages = false
+                currentMessages = currentMessages.map {
+                    if (it.imageUrls.isNotEmpty()) it.copy(imageUrls = emptyList()) else it
+                }
+                emit(StreamEvent.Notice("当前模型不支持看图或图片无法访问，已自动转为纯文本"))
+                continue
+            }
+            break
         }
     }.flowOn(Dispatchers.IO)
 }

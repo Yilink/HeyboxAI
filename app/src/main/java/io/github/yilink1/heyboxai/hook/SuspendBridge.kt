@@ -1,30 +1,29 @@
 package io.github.yilink1.heyboxai.hook
 
+import android.os.Looper
+import android.util.Log
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import java.util.WeakHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.EmptyCoroutineContext
 
 /**
- * 跨 ClassLoader 挂起函数反射调用桥接器
+ * 跨 ClassLoader 挂起函数反射调用桥接器。
  *
- * 规范化反射调用 Kotlin suspend 方法，统一处理代理 Continuation、异常拆包与超时控制，
- * 彻底消除业务类中大段重复的动态代理逻辑，并剔除反编译历史遗留的混淆类名残留。
+ * 缓存宿主 EmptyCoroutineContext 与 COROUTINE_SUSPENDED 句柄，统一处理主线程保护、
+ * 跨 ClassLoader CoroutineContext 构造、InvocationTargetException 拆包与超时控制。
  */
 object SuspendBridge {
 
-    /**
-     * 调用宿主对象的挂起方法
-     *
-     * @param target 调用目标实例 (如 LinkPostRepository)
-     * @param method 目标挂起方法 (其末尾参数必为 Continuation)
-     * @param args 普通入参 (不包含末尾的 Continuation)
-     * @param classLoader 宿主 ClassLoader
-     * @param timeoutMs 超时时间限制 (毫秒)
-     * @return 挂起方法返回的正常结果对象
-     */
+    private const val TAG = "HeyboxAI_SuspendBridge"
+    private val emptyContextCache = WeakHashMap<ClassLoader, Any>()
+    private val suspendedTokenCache = WeakHashMap<ClassLoader, Any>()
+    private val cacheLock = Any()
+
     fun invokeSuspend(
         target: Any,
         method: Method,
@@ -32,42 +31,22 @@ object SuspendBridge {
         classLoader: ClassLoader,
         timeoutMs: Long
     ): Any? {
-        val lastParamIdx = method.parameterTypes.size - 1
+        val isMainThread = runCatching { Looper.myLooper() == Looper.getMainLooper() }.getOrDefault(false)
+        check(!isMainThread) { "禁止在主线程阻塞调用挂起函数 ${method.name}" }
+
+        val paramTypes = method.parameterTypes
+        val lastParamIdx = paramTypes.size - 1
         require(lastParamIdx >= 0) { "方法 ${method.name} 没有参数" }
-
-        val continuationClass = method.parameterTypes[lastParamIdx]
-        // 不再按类名/类型强校验：只要调用方能接受宿主 Continuation 代理即放行。
-        // 之前的硬校验在跨 ClassLoader 场景会误判（logcat: "方法 h 的末尾参数并非 Continuation"），
-        // 导致主评论分页 1ms 内熔断，永远只有第一页 30 楼。
-        val isContinuation = continuationClass.name.contains("Continuation") ||
-            runCatching { classLoader.loadClass("kotlin.coroutines.Continuation").isAssignableFrom(continuationClass) }.getOrDefault(false)
-        if (!isContinuation) {
-            android.util.Log.w("HeyboxAI_SuspendBridge", "末尾参数类型未识别为 Continuation (${continuationClass.name})，仍尝试调用")
+        require(args.size == lastParamIdx) {
+            "方法 ${method.name} 入参数量不匹配: expected=$lastParamIdx, actual=${args.size}"
         }
 
-        // 统一获取干净的标准协程上下文，若跨 ClassLoader 隔离则动态代理兜底
-        val coroutineContext = try {
-            val emptyCtxClass = classLoader.loadClass("kotlin.coroutines.EmptyCoroutineContext")
-            emptyCtxClass.getField("INSTANCE").get(null)
-        } catch (e: Throwable) {
-            try {
-                EmptyCoroutineContext
-            } catch (e2: Throwable) {
-                val contextClass = classLoader.loadClass("kotlin.coroutines.CoroutineContext")
-                Proxy.newProxyInstance(classLoader, arrayOf(contextClass)) { _, ctxMethod, ctxArgs ->
-                    when (ctxMethod.name) {
-                        "get" -> null
-                        "fold" -> ctxArgs?.getOrNull(0)
-                        "plus" -> ctxArgs?.getOrNull(0)
-                        "minusKey" -> null
-                        "hashCode" -> 0
-                        "equals" -> false
-                        "toString" -> "EmptyCoroutineContext"
-                        else -> null
-                    }
-                }
-            }
+        val continuationClass = paramTypes[lastParamIdx]
+        require(continuationClass.isInterface) {
+            "方法 ${method.name} 末尾参数 ${continuationClass.name} 不是接口，无法代理 Continuation"
         }
+
+        val coroutineContext = resolveHostEmptyCoroutineContext(classLoader, continuationClass)
 
         val latch = CountDownLatch(1)
         val resultRef = AtomicReference<Any?>()
@@ -76,20 +55,15 @@ object SuspendBridge {
         val proxyContinuation = Proxy.newProxyInstance(
             classLoader,
             arrayOf(continuationClass)
-        ) { _, proxyMethod, methodArgs ->
+        ) { proxy, proxyMethod, methodArgs ->
             when (proxyMethod.name) {
                 "getContext" -> coroutineContext
                 "resumeWith" -> {
                     val resultObj = methodArgs?.getOrNull(0)
                     try {
-                        if (resultObj != null && (resultObj.javaClass.name == "kotlin.Result\$Failure" || (resultObj.javaClass.name.endsWith("\$Failure") && resultObj.javaClass.name.startsWith("kotlin.Result")))) {
-                            val exceptionField = resultObj.javaClass.declaredFields.firstOrNull {
-                                Throwable::class.java.isAssignableFrom(it.type)
-                            }
-                            exceptionField?.isAccessible = true
-                            val ex = exceptionField?.get(resultObj) as? Throwable
-                                ?: RuntimeException("Kotlin Result.Failure: $resultObj")
-                            errorRef.set(ex)
+                        val failureEx = extractKotlinResultFailure(resultObj)
+                        if (failureEx != null) {
+                            errorRef.set(failureEx)
                         } else {
                             resultRef.set(resultObj)
                         }
@@ -100,34 +74,107 @@ object SuspendBridge {
                     }
                     null
                 }
-                "hashCode" -> System.identityHashCode(this)
-                "equals" -> false
-                "toString" -> "ProxyContinuation@${Integer.toHexString(System.identityHashCode(this))}"
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === methodArgs?.getOrNull(0)
+                "toString" -> "ProxyContinuation@${Integer.toHexString(System.identityHashCode(proxy))}"
                 else -> null
             }
         }
 
-        // 组装实际调用的完整入参列表：args + Continuation
         val fullArgs = Array(args.size + 1) { i ->
             if (i < args.size) args[i] else proxyContinuation
         }
 
-        val invokeReturn = method.invoke(target, *fullArgs)
+        if (!method.isAccessible) {
+            method.isAccessible = true
+        }
 
-        // 如果该方法没有立即挂起而是同步返回了结果
-        // COROUTINE_SUSPENDED 是 CoroutineSingletons 枚举常量，类名里不含该字样，必须按枚举名判断
-        val isSuspended = (invokeReturn as? Enum<*>)?.name == "COROUTINE_SUSPENDED"
-        if (!isSuspended) {
+        val invokeReturn = try {
+            method.invoke(target, *fullArgs)
+        } catch (e: InvocationTargetException) {
+            throw e.targetException ?: e
+        }
+
+        if (!isCoroutineSuspended(invokeReturn, classLoader)) {
             return invokeReturn
         }
 
-        // 等待异步 resumeWith 完成
-        val completed = latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        val completed = latch.await(timeoutMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         if (!completed) {
-            throw java.util.concurrent.TimeoutException("挂起函数 ${method.name} 调用超时 (${timeoutMs}ms)")
+            throw TimeoutException("挂起函数 ${method.name} 调用超时 (${timeoutMs}ms)")
         }
 
         errorRef.get()?.let { throw it }
         return resultRef.get()
+    }
+
+    /**
+     * 从宿主 ClassLoader 获取 EmptyCoroutineContext；失败时从 continuation.getContext() 返回类型构造动态代理，
+     * 抗 Kotlin stdlib 重定位/混淆且绝不混入模块自身的 EmptyCoroutineContext。
+     */
+    private fun resolveHostEmptyCoroutineContext(
+        classLoader: ClassLoader,
+        continuationClass: Class<*>
+    ): Any {
+        synchronized(cacheLock) {
+            emptyContextCache[classLoader]?.let { return it }
+        }
+
+        val resolved = runCatching {
+            val emptyCtxClass = classLoader.loadClass("kotlin.coroutines.EmptyCoroutineContext")
+            emptyCtxClass.getField("INSTANCE").get(null)
+        }.getOrNull() ?: run {
+            val contextClass = runCatching {
+                continuationClass.getMethod("getContext").returnType
+            }.getOrNull()?.takeIf { it.isInterface }
+                ?: classLoader.loadClass("kotlin.coroutines.CoroutineContext")
+            Proxy.newProxyInstance(classLoader, arrayOf(contextClass)) { proxy, ctxMethod, ctxArgs ->
+                when (ctxMethod.name) {
+                    "get" -> null
+                    "fold" -> ctxArgs?.getOrNull(0)
+                    "plus" -> ctxArgs?.getOrNull(0) ?: proxy
+                    "minusKey" -> proxy
+                    "hashCode" -> System.identityHashCode(proxy)
+                    "equals" -> proxy === ctxArgs?.getOrNull(0)
+                    "toString" -> "ProxyEmptyCoroutineContext"
+                    else -> null
+                }
+            }
+        }
+
+        synchronized(cacheLock) {
+            emptyContextCache[classLoader] = resolved
+        }
+        return resolved
+    }
+
+    private fun isCoroutineSuspended(value: Any?, classLoader: ClassLoader): Boolean {
+        if (value == null) return false
+        val hostToken = synchronized(cacheLock) {
+            suspendedTokenCache[classLoader] ?: runCatching {
+                val intrinsics = classLoader.loadClass("kotlin.coroutines.intrinsics.IntrinsicsKt")
+                intrinsics.getMethod("getCOROUTINE_SUSPENDED").invoke(null)
+            }.getOrNull()?.also { suspendedTokenCache[classLoader] = it }
+        }
+        if (hostToken != null && value === hostToken) return true
+        return (value as? Enum<*>)?.name == "COROUTINE_SUSPENDED"
+    }
+
+    private fun extractKotlinResultFailure(resultObj: Any?): Throwable? {
+        if (resultObj == null) return null
+        val clazz = resultObj.javaClass
+        val name = clazz.name
+        val looksLikeFailure = name == "kotlin.Result\$Failure" ||
+            (name.startsWith("kotlin.Result") && name.endsWith("\$Failure")) ||
+            (clazz.declaredFields.size == 1 &&
+                Throwable::class.java.isAssignableFrom(clazz.declaredFields[0].type))
+        if (!looksLikeFailure) return null
+
+        val exceptionField = clazz.declaredFields.firstOrNull {
+            Throwable::class.java.isAssignableFrom(it.type)
+        }
+        exceptionField?.isAccessible = true
+        return exceptionField?.get(resultObj) as? Throwable
+            ?: RuntimeException("Kotlin Result.Failure: $resultObj")
     }
 }

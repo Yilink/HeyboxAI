@@ -11,19 +11,30 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object RequestGuard {
 
-    /** 尽力从异常链中取出 HTTP 状态码（Retrofit HttpException.code() 或 "HTTP 403" 形式的消息） */
+    private val HTTP_STATUS_REGEX = Regex("""(?i)\bHTTP(?:/[\d.]+)?\s+(\d{3})\b""")
+    private val CODE_GETTERS = listOf("code", "getCode", "statusCode", "getStatusCode")
+
+    /** 尽力从异常链中取出 HTTP 状态码（Retrofit HttpException.code() / ApiException.getCode() 或 "HTTP 403" 消息） */
     fun httpCode(t: Throwable?): Int? {
         var cur = t
         var depth = 0
         while (cur != null && depth < 6) {
-            try {
-                val m = cur.javaClass.methods.firstOrNull {
-                    it.name == "code" && it.parameterCount == 0 && it.returnType == Int::class.javaPrimitiveType
+            for (methodName in CODE_GETTERS) {
+                try {
+                    val m = cur.javaClass.methods.firstOrNull {
+                        it.name == methodName &&
+                            it.parameterCount == 0 &&
+                            (it.returnType == Int::class.javaPrimitiveType || it.returnType == Integer::class.java)
+                    }
+                    (m?.invoke(cur) as? Int)?.let { if (it in 100..599) return it }
+                } catch (_: Throwable) {
                 }
-                (m?.invoke(cur) as? Int)?.let { if (it in 100..599) return it }
-            } catch (ignored: Throwable) {
             }
-            Regex("""HTTP (\d{3})""").find(cur.message ?: "")?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+            val msg = cur.message
+            if (!msg.isNullOrBlank()) {
+                val parsed = HTTP_STATUS_REGEX.find(msg)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (parsed != null && parsed in 100..599) return parsed
+            }
             cur = cur.cause
             depth++
         }
@@ -32,11 +43,25 @@ object RequestGuard {
 
     fun isRateLimitOrBlocked(t: Throwable?): Boolean = httpCode(t).let { it == 403 || it == 429 }
 
-    fun sleepJitter(minMs: Long, maxMs: Long) {
-        try {
-            Thread.sleep(ThreadLocalRandom.current().nextLong(minMs, maxMs + 1))
-        } catch (e: InterruptedException) {
+    /**
+     * 随机抖动休眠。返回 true 表示正常睡完，false 表示线程被中断。
+     */
+    fun sleepJitter(minMs: Long, maxMs: Long): Boolean {
+        val lo = minMs.coerceAtLeast(0L)
+        val hi = maxMs.coerceAtLeast(lo)
+        val delay = if (hi == lo) {
+            lo
+        } else {
+            val bound = if (hi == Long.MAX_VALUE) hi else hi + 1L
+            ThreadLocalRandom.current().nextLong(lo, bound)
+        }
+        if (delay <= 0L) return !Thread.currentThread().isInterrupted
+        return try {
+            Thread.sleep(delay)
+            true
+        } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
+            false
         }
     }
 

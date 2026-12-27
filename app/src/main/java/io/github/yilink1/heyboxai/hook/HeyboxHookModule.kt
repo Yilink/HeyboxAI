@@ -1,10 +1,10 @@
 package io.github.yilink1.heyboxai.hook
 
-import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.Context
+import android.app.Dialog
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -12,116 +12,252 @@ import android.util.Log
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
-import io.github.yilink1.heyboxai.ui.AiSummaryBottomSheet
+import android.widget.Toast
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
+import io.github.yilink1.heyboxai.ui.AiSummaryBottomSheet
+import io.github.yilink1.heyboxai.ui.HeyboxSettingsDialog
+import java.lang.ref.WeakReference
+import java.lang.reflect.Method
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class HeyboxHookModule : XposedModule() {
 
     companion object {
         const val TAG = "HeyboxAI"
         const val TARGET_PKG = "com.max.xiaoheihe"
-        val TARGET_ACTIVITIES = listOf(
+        val TARGET_ACTIVITIES = setOf(
             "com.max.xiaoheihe.module.bbs.post.ui.activitys.v2.BasePostPageActivityV2",
             "com.max.xiaoheihe.module.bbs.post.ui.activitys.v2.WebNewsPostPageActivityV2",
             "com.max.xiaoheihe.module.bbs.post.ui.activitys.v2.PicturePostPageActivityV2",
             "com.max.xiaoheihe.module.bbs.post.ui.activitys.NormalPostPageActivity"
         )
         const val BTN_TAG = "heybox_ai_floating_btn"
+
+        @Volatile
+        private var pendingAutoOpenLinkId: String = ""
+
+        @Volatile
+        private var pendingAutoOpenExpireAt: Long = 0L
+
+        @Volatile
+        private var pendingAutoOpenSourceRef: WeakReference<Activity> = WeakReference(null)
+
+        fun requestAutoOpenAiForLink(linkId: String, sourceActivity: Activity) {
+            if (linkId.isBlank()) return
+            pendingAutoOpenLinkId = linkId
+            pendingAutoOpenSourceRef = WeakReference(sourceActivity)
+            pendingAutoOpenExpireAt = System.currentTimeMillis() + 8_000L
+        }
+
+        fun clearPendingAutoOpenAi() {
+            pendingAutoOpenLinkId = ""
+            pendingAutoOpenExpireAt = 0L
+            pendingAutoOpenSourceRef = WeakReference(null)
+        }
+
+        /**
+         * 检查当前 Activity 是否有待自动打开的 AI 面板（不立即消费，避免被 NormalPostPageActivity 250ms 中转跳板提前吃掉）。
+         */
+        private fun peekPendingAutoOpenLinkId(act: Activity): String? {
+            val targetId = pendingAutoOpenLinkId
+            if (targetId.isBlank()) return null
+            if (System.currentTimeMillis() > pendingAutoOpenExpireAt) {
+                clearPendingAutoOpenAi()
+                return null
+            }
+            if (pendingAutoOpenSourceRef.get() === act) return null
+            return targetId
+        }
+
+        private fun consumePendingAutoOpenLinkId(act: Activity): String? {
+            val targetId = peekPendingAutoOpenLinkId(act) ?: return null
+            clearPendingAutoOpenAi()
+            return targetId
+        }
     }
+
+    private val installed = AtomicBoolean(false)
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val hiddenButtonActivities = Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
+    private val activeMenuDialogs = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<Dialog>>())
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         super.onPackageReady(param)
 
-        if (param.packageName != TARGET_PKG) {
-            return
+        if (param.packageName != TARGET_PKG) return
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            val procName = runCatching { android.app.Application.getProcessName() }.getOrNull()
+            if (!procName.isNullOrBlank() && procName != TARGET_PKG) return
         }
+        if (!installed.compareAndSet(false, true)) return
 
         Log.i(TAG, "Xiaoheihe package ready, injecting hooks...")
-
         val classLoader = param.classLoader
 
         // 0. 安装跨版本稳定的 OkHttp 网络层数据嗅探器
         HeyboxNetworkSniffer.install(this, classLoader)
 
-        // 0.5 监听宿主评论分页请求参数，记录每个帖子当前选中的排序方式（热门 / 正序 / 倒序）
+        // 0.5 监听宿主评论分页请求参数，记录当前帖子排序方式与只看楼主状态
         hookSortFilterTracker(classLoader)
 
-        // 1. 安装 ViewPager 测量异常防护盾（彻底阻断小黑盒自身 PagerAdapter 数量不同步导致的闪退）
+        // 1. 安装 ViewPager 测量异常防护盾
         protectViewPager(classLoader)
 
-        for (activityName in TARGET_ACTIVITIES) {
-            try {
-                val activityClass = classLoader.loadClass(activityName)
-                val onResumeMethod = activityClass.getMethod("onResume")
+        // 2. 统一去重注册帖子 Activity 与通用设置页生命周期 Hook（避免对同一基类方法重复挂钩）
+        val postActivityClasses = TARGET_ACTIVITIES.mapNotNull { name ->
+            runCatching { classLoader.loadClass(name) }
+                .onFailure { Log.w(TAG, "跳过未找到的帖子 Activity: $name (${it.message})") }
+                .getOrNull()
+        }
+        val settingsActivityClass = runCatching {
+            classLoader.loadClass(GeneralSettingsEntryHook.TARGET_ACTIVITY)
+        }.onFailure {
+            Log.w(TAG, "跳过通用设置页入口 Hook: ${it.message}")
+        }.getOrNull()
 
-                hook(onResumeMethod)
-                    .setPriority(XposedInterface.PRIORITY_DEFAULT)
-                    .intercept { chain ->
-                        val result = chain.proceed()
-                        try {
-                            val activity = chain.thisObject as? Activity
-                            activity?.let { act ->
-                                Handler(Looper.getMainLooper()).post {
-                                    injectAiButton(act)
-                                }
-                            }
-                        } catch (e: Throwable) {
-                            Log.e(TAG, "Error in onResume post-processing", e)
-                        }
-                        result
-                    }
+        val allLifecycleClasses = if (settingsActivityClass != null) {
+            postActivityClasses + settingsActivityClass
+        } else {
+            postActivityClasses
+        }
 
-                // 2. 监听日夜间模式等配置改变，动态重新渲染 AI 按钮与配色
-                try {
-                    val onConfigMethod = activityClass.getMethod("onConfigurationChanged", Configuration::class.java)
-                    hook(onConfigMethod)
+        val hookedOnResume = HashSet<Method>()
+        val hookedOnConfig = HashSet<Method>()
+        val hookedOnDestroy = HashSet<Method>()
+
+        for (activityClass in allLifecycleClasses) {
+            findMethodInHierarchy(activityClass, "onResume")?.let { m ->
+                if (hookedOnResume.add(m)) {
+                    hook(m)
                         .setPriority(XposedInterface.PRIORITY_DEFAULT)
                         .intercept { chain ->
                             val result = chain.proceed()
-                            try {
-                                val activity = chain.thisObject as? Activity
-                                activity?.let { act ->
-                                    Handler(Looper.getMainLooper()).post {
-                                        val decorView = act.window.decorView as? ViewGroup
-                                        val oldBtn = decorView?.findViewWithTag<View>(BTN_TAG)
-                                        if (oldBtn != null) {
-                                            decorView.removeView(oldBtn)
+                            val act = chain.thisObject as? Activity
+                            if (act != null) {
+                                when {
+                                    act.javaClass.name == GeneralSettingsEntryHook.TARGET_ACTIVITY -> {
+                                        mainHandler.post { GeneralSettingsEntryHook.onActivityResumed(act) }
+                                    }
+                                    isTargetPostActivity(act, postActivityClasses) -> {
+                                        mainHandler.post {
+                                            try {
+                                                if (hiddenButtonActivities[act] != true) {
+                                                    injectAiButton(act)
+                                                }
+                                                if (peekPendingAutoOpenLinkId(act) != null) {
+                                                    mainHandler.postDelayed({
+                                                        if (!act.isFinishing && !act.isDestroyed && act.hasWindowFocus()) {
+                                                            val targetId = consumePendingAutoOpenLinkId(act)
+                                                            if (targetId != null) {
+                                                                onAiButtonClicked(act, overrideLinkId = targetId)
+                                                            }
+                                                        }
+                                                    }, 380L)
+                                                }
+                                            } catch (e: Throwable) {
+                                                Log.e(TAG, "onResume 注入 AI 按钮异常", e)
+                                            }
                                         }
-                                        injectAiButton(act)
                                     }
                                 }
-                            } catch (ignored: Throwable) {}
+                            }
                             result
                         }
-                } catch (ignored: Throwable) {}
+                    Log.i(TAG, "Successfully hooked ${m.declaringClass.simpleName}.onResume")
+                }
+            }
 
-                // 3. 监听 Activity 销毁，安全关闭任何残留的 Dialog，彻底杜绝 WindowLeaked
-                try {
-                    val onDestroyMethod = activityClass.getMethod("onDestroy")
-                    hook(onDestroyMethod)
+            findMethodInHierarchy(activityClass, "onConfigurationChanged", Configuration::class.java)?.let { m ->
+                if (hookedOnConfig.add(m)) {
+                    hook(m)
                         .setPriority(XposedInterface.PRIORITY_DEFAULT)
                         .intercept { chain ->
-                            try {
-                                AiSummaryBottomSheet.dismissCurrent()
-                            } catch (ignored: Throwable) {}
+                            val result = chain.proceed()
+                            val act = chain.thisObject as? Activity
+                            if (act != null) {
+                                when {
+                                    act.javaClass.name == GeneralSettingsEntryHook.TARGET_ACTIVITY -> {
+                                        mainHandler.post { GeneralSettingsEntryHook.onActivityConfigChanged(act) }
+                                    }
+                                    isTargetPostActivity(act, postActivityClasses) -> {
+                                        mainHandler.post {
+                                            try {
+                                                dismissButtonMenu(act)
+                                                HeyboxSettingsDialog.dismissForActivity(act)
+                                                AiSummaryBottomSheet.dismissForActivity(act)
+                                                val decorView = act.window?.decorView as? ViewGroup
+                                                decorView?.findViewWithTag<View>(BTN_TAG)?.let { decorView.removeView(it) }
+                                                if (hiddenButtonActivities[act] != true) {
+                                                    injectAiButton(act)
+                                                }
+                                            } catch (_: Throwable) {}
+                                        }
+                                    }
+                                }
+                            }
+                            result
+                        }
+                }
+            }
+
+            findMethodInHierarchy(activityClass, "onDestroy")?.let { m ->
+                if (hookedOnDestroy.add(m)) {
+                    hook(m)
+                        .setPriority(XposedInterface.PRIORITY_DEFAULT)
+                        .intercept { chain ->
+                            val act = chain.thisObject as? Activity
+                            if (act != null) {
+                                when {
+                                    act.javaClass.name == GeneralSettingsEntryHook.TARGET_ACTIVITY -> {
+                                        GeneralSettingsEntryHook.onActivityDestroyed(act)
+                                    }
+                                    isTargetPostActivity(act, postActivityClasses) -> {
+                                        try {
+                                            dismissButtonMenu(act)
+                                            HeyboxSettingsDialog.dismissForActivity(act)
+                                            AiSummaryBottomSheet.dismissForActivity(act)
+                                            hiddenButtonActivities.remove(act)
+                                        } catch (_: Throwable) {}
+                                    }
+                                }
+                            }
                             chain.proceed()
                         }
-                } catch (ignored: Throwable) {}
-
-                Log.i(TAG, "Successfully hooked $activityName.onResume")
-            } catch (e: Throwable) {
-                Log.w(TAG, "Failed or skipped hook for $activityName: ${e.message}")
+                }
             }
         }
     }
 
+    private fun isTargetPostActivity(activity: Activity, targetClasses: List<Class<*>>): Boolean {
+        val cls = activity.javaClass
+        if (TARGET_ACTIVITIES.contains(cls.name)) return true
+        return targetClasses.any { it.isAssignableFrom(cls) }
+    }
+
+    private fun findMethodInHierarchy(clazz: Class<*>, name: String, vararg paramTypes: Class<*>): Method? {
+        var cur: Class<*>? = clazz
+        while (cur != null && cur != Any::class.java) {
+            try {
+                val m = cur.getDeclaredMethod(name, *paramTypes)
+                m.isAccessible = true
+                return m
+            } catch (_: NoSuchMethodException) {
+                cur = cur.superclass
+            }
+        }
+        return null
+    }
+
     /**
-     * 监听宿主 LinkPostRepository 主评论分页入口，在宿主加载第 1 页或切换排序（热门/正序/倒序）时
-     * 记录该帖实际的 sort_filter（如 hot / time_aes / time_desc），供后台静默翻页保持一致。
+     * 监听宿主 LinkPostRepository 主评论分页入口，在宿主加载第 1 页或切换排序/只看楼主时同步状态。
      */
     private fun hookSortFilterTracker(classLoader: ClassLoader) {
         try {
@@ -133,18 +269,26 @@ class HeyboxHookModule : XposedModule() {
             hook(method)
                 .setPriority(XposedInterface.PRIORITY_LOWEST)
                 .intercept { chain ->
-                    try {
-                        val args = chain.args
-                        if (args.size >= 6) {
-                            val linkId = args[0] as? String
-                            val page = args[1] as? String
-                            val sortFilter = args[5] as? String
-                            // 仅记录宿主第 1 页加载/切换排序时的参数，避免插件自身翻页（page >= 2）反向覆盖
-                            if (!linkId.isNullOrBlank() && !sortFilter.isNullOrBlank() && (page == "1" || page == "0" || page.isNullOrBlank())) {
-                                HeyboxDataRepository.recordSortFilter(linkId, sortFilter)
+                    if (!SnifferSuppression.isCurrentThreadSuppressed()) {
+                        try {
+                            val args = chain.args
+                            if (args.size >= 7) {
+                                val linkId = args[0] as? String
+                                val page = args[1] as? String
+                                val sortFilter = args[5] as? String
+                                val ownerOnly = args[6] as? String
+                                val isFirstPage = page == "1" || page == "0" || page.isNullOrBlank()
+                                if (!linkId.isNullOrBlank() && isFirstPage) {
+                                    if (sortFilter != null) {
+                                        HeyboxDataRepository.recordSortFilter(linkId, sortFilter)
+                                    }
+                                    if (ownerOnly != null) {
+                                        HeyboxDataRepository.recordOwnerOnly(linkId, ownerOnly)
+                                    }
+                                }
                             }
-                        }
-                    } catch (ignored: Throwable) {}
+                        } catch (_: Throwable) {}
+                    }
                     chain.proceed()
                 }
             Log.i(TAG, "成功安装评论排序监听: ${repoClass.simpleName}.${method.name}")
@@ -154,12 +298,25 @@ class HeyboxHookModule : XposedModule() {
     }
 
     /**
-     * 针对小黑盒自身 SlideViewPager 在焦点改变重新测量时抛出 IllegalStateException 的全局保护盾
+     * 针对小黑盒自身 SlideViewPager 在焦点改变重新测量时抛出 IllegalStateException 的防护盾。
      */
     private fun protectViewPager(classLoader: ClassLoader) {
         try {
             val viewPagerClass = classLoader.loadClass("androidx.viewpager.widget.ViewPager")
+            val pagerAdapterClass = runCatching {
+                classLoader.loadClass("androidx.viewpager.widget.PagerAdapter")
+            }.getOrNull()
+            val adapterField = runCatching { viewPagerClass.getDeclaredField("mAdapter") }.getOrNull()
+                ?: viewPagerClass.declaredFields.firstOrNull { f ->
+                    pagerAdapterClass != null && pagerAdapterClass.isAssignableFrom(f.type)
+                }
+            adapterField?.isAccessible = true
+
+            val setMeasuredDim = View::class.java.getDeclaredMethod("setMeasuredDimension", Integer.TYPE, Integer.TYPE).apply {
+                isAccessible = true
+            }
             val onMeasureMethod = viewPagerClass.getDeclaredMethod("onMeasure", Integer.TYPE, Integer.TYPE)
+
             hook(onMeasureMethod)
                 .setPriority(XposedInterface.PRIORITY_HIGHEST)
                 .intercept { chain ->
@@ -170,23 +327,22 @@ class HeyboxHookModule : XposedModule() {
                             Log.w(TAG, "捕获并拦截 ViewPager 测量崩溃: ${e.message}")
                             val pager = chain.thisObject as? View
                             if (pager != null) {
+                                // 使用安全默认测量尺寸兜底，并在下一帧通知 adapter 刷新，避免在 onMeasure 内重入
                                 try {
-                                    val adapterField = viewPagerClass.getDeclaredField("mAdapter").apply { isAccessible = true }
-                                    val adapter = adapterField.get(pager)
-                                    adapter?.javaClass?.getMethod("notifyDataSetChanged")?.invoke(adapter)
-                                    chain.proceed()
-                                } catch (t: Throwable) {
-                                    try {
-                                        val setDim = View::class.java.getDeclaredMethod("setMeasuredDimension", Integer.TYPE, Integer.TYPE).apply { isAccessible = true }
-                                        val wSpec = chain.args[0] as Int
-                                        val hSpec = chain.args[1] as Int
-                                        setDim.invoke(pager, View.getDefaultSize(0, wSpec), View.getDefaultSize(0, hSpec))
-                                    } catch (ignored: Throwable) {}
-                                    null
-                                }
-                            } else {
-                                null
+                                    val wSpec = chain.args[0] as Int
+                                    val hSpec = chain.args[1] as Int
+                                    setMeasuredDim.invoke(pager, View.getDefaultSize(0, wSpec), View.getDefaultSize(0, hSpec))
+                                    val adapter = adapterField?.get(pager)
+                                    if (adapter != null) {
+                                        pager.post {
+                                            runCatching {
+                                                adapter.javaClass.getMethod("notifyDataSetChanged").invoke(adapter)
+                                            }
+                                        }
+                                    }
+                                } catch (_: Throwable) {}
                             }
+                            null
                         } else {
                             throw e
                         }
@@ -198,17 +354,14 @@ class HeyboxHookModule : XposedModule() {
         }
     }
 
-    @SuppressLint("ClickableViewAccessibility")
     private fun injectAiButton(activity: Activity) {
-        val decorView = activity.window.decorView as? ViewGroup ?: return
-
-        // 防止重复注入
-        if (decorView.findViewWithTag<View>(BTN_TAG) != null) {
-            return
-        }
+        if (activity.isFinishing || activity.isDestroyed) return
+        val decorView = activity.window?.decorView as? ViewGroup ?: return
+        if (decorView.findViewWithTag<View>(BTN_TAG) != null) return
 
         decorView.post {
-            if (activity.isFinishing || (android.os.Build.VERSION.SDK_INT >= 17 && activity.isDestroyed)) return@post
+            if (activity.isFinishing || activity.isDestroyed) return@post
+            if (hiddenButtonActivities[activity] == true) return@post
             if (decorView.findViewWithTag<View>(BTN_TAG) != null) return@post
 
             val density = activity.resources.displayMetrics.density
@@ -218,109 +371,86 @@ class HeyboxHookModule : XposedModule() {
             val btnW = dp(38)
             val btnH = dp(28)
 
-            // 原生扁平胶囊风格：贴合小黑盒顶栏图标与设计语言（26dp 高度精致微胶囊）
             val btnBg = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(14).toFloat()
-                if (isDark) {
-                    setColor(Color.parseColor("#25272B"))
-                } else {
-                    setColor(Color.parseColor("#F2F3F5"))
-                }
+                setColor(Color.parseColor(if (isDark) "#25272B" else "#F2F3F5"))
             }
 
             val aiBtn = TextView(activity).apply {
                 tag = BTN_TAG
                 text = "AI"
                 textSize = 13f
-                setTextColor(if (isDark) Color.parseColor("#ECECEE") else Color.parseColor("#1F1F1F"))
+                setTextColor(Color.parseColor(if (isDark) "#ECECEE" else "#1F1F1F"))
                 gravity = Gravity.CENTER
                 paint.isFakeBoldText = true
                 background = btnBg
                 isClickable = true
+                contentDescription = "打开 AI 帖子总结"
             }
 
-            aiBtn.setOnClickListener {
-                onAiButtonClicked(activity)
-            }
-
-            val lp = FrameLayout.LayoutParams(
-                btnW,
-                btnH
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-            }
-
-            decorView.addView(aiBtn, lp)
-
-            // 精准计算并贴合在分享按钮左侧
-            positionAiButtonNextToShare(activity, decorView, aiBtn, btnW, btnH)
-
-            // 150ms 延迟校准，确保异步渲染与动画完成后位置绝对精准
-            decorView.postDelayed({
-                if (aiBtn.parent != null && !activity.isFinishing) {
-                    positionAiButtonNextToShare(activity, decorView, aiBtn, btnW, btnH)
-                }
-            }, 150)
-
-            // 单击打开 AI 面板；长按弹出位置菜单（收起）
+            aiBtn.setOnClickListener { onAiButtonClicked(activity) }
             aiBtn.setOnLongClickListener {
                 showButtonMenu(activity, decorView)
                 true
             }
+
+            val lp = FrameLayout.LayoutParams(btnW, btnH).apply {
+                gravity = Gravity.TOP or Gravity.START
+            }
+            decorView.addView(aiBtn, lp)
+
+            positionAiButtonNextToShare(activity, decorView, aiBtn, btnW, btnH)
+
+            decorView.postDelayed({
+                if (aiBtn.parent != null && !activity.isFinishing && !activity.isDestroyed) {
+                    positionAiButtonNextToShare(activity, decorView, aiBtn, btnW, btnH)
+                }
+            }, 150)
         }
     }
 
     /**
-     * 动态寻找顶栏右上角的分享按钮，并将 AI 按钮像素级紧贴在分享按钮左侧一个身位
+     * 动态寻找顶栏右上角分享按钮，使用窗口相对坐标定位（兼容分屏与小窗模式）。
      */
     private fun positionAiButtonNextToShare(activity: Activity, decorView: ViewGroup, aiBtn: TextView, btnW: Int, btnH: Int) {
         val density = activity.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
 
-        val screenW = decorView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
-        val statusBarHeight = getStatusBarHeight(activity)
+        val windowW = decorView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels
+        val topInset = getTopWindowInset(activity, decorView)
 
-        val shareBtn = findTopRightActionButton(decorView, screenW, statusBarHeight)
+        val shareBtn = findTopRightActionButton(decorView, windowW, topInset)
         if (shareBtn != null) {
             val loc = IntArray(2)
-            shareBtn.getLocationOnScreen(loc)
+            shareBtn.getLocationInWindow(loc)
             val shareX = loc[0]
             val shareY = loc[1]
             val shareH = shareBtn.height.takeIf { it > 0 } ?: dp(40)
 
-            // 严格贴在可见分享按钮左侧，保持 8dp 间距，垂直完全居中对齐
             aiBtn.x = (shareX - btnW - dp(8)).toFloat().coerceAtLeast(dp(8).toFloat())
-            aiBtn.y = (shareY + (shareH - btnH) / 2).toFloat()
-            Log.i(TAG, "AI button locked next to shareBtn: x=${aiBtn.x}, y=${aiBtn.y} (shareX=$shareX, shareY=$shareY)")
+            aiBtn.y = (shareY + (shareH - btnH) / 2).toFloat().coerceAtLeast(topInset.toFloat())
         } else {
-            // 精确几何保底：顶栏通常高度 48dp，分享按钮右边距 12dp，宽度约 40dp
-            val fallbackShareLeft = screenW - dp(12) - dp(40)
+            val fallbackShareLeft = windowW - dp(12) - dp(40)
             aiBtn.x = (fallbackShareLeft - btnW - dp(8)).toFloat().coerceAtLeast(dp(8).toFloat())
-            aiBtn.y = (statusBarHeight + (dp(48) - btnH) / 2).toFloat()
-            Log.i(TAG, "AI button fallback positioned: x=${aiBtn.x}, y=${aiBtn.y}")
+            aiBtn.y = (topInset + (dp(48) - btnH) / 2).toFloat()
         }
     }
 
-    /**
-     * 严格在屏幕可见区域的顶栏右上角寻找操作按钮（分享图标）
-     */
-    private fun findTopRightActionButton(decorView: ViewGroup, screenW: Int, statusBarH: Int): View? {
+    private fun findTopRightActionButton(decorView: ViewGroup, windowW: Int, topInset: Int): View? {
         val density = decorView.resources.displayMetrics.density
         fun dp(v: Int) = (v * density).toInt()
 
-        val topBarTop = statusBarH
-        val topBarBottom = statusBarH + dp(54)
-        val rightThreshold = screenW - dp(64)
+        val topBarTop = topInset
+        val topBarBottom = topInset + dp(56)
+        val rightThreshold = windowW - dp(64)
         var bestView: View? = null
         var maxRight = -1
+        val loc = IntArray(2)
 
         fun scan(v: View) {
-            if (v.visibility != View.VISIBLE) return
-            if (v.tag == BTN_TAG) return
-
-            val loc = IntArray(2)
-            v.getLocationOnScreen(loc)
+            if (v.visibility != View.VISIBLE || v.tag == BTN_TAG) return
+            v.getLocationInWindow(loc)
             val vx = loc[0]
             val vy = loc[1]
             val vw = v.width
@@ -328,8 +458,7 @@ class HeyboxHookModule : XposedModule() {
             val vRight = vx + vw
             val vBottom = vy + vh
 
-            // 必须严格在屏幕可见顶栏 54dp 垂直范围内，且严格在屏幕最右侧 64dp 可见区域内
-            if (vx in rightThreshold..screenW && vRight <= screenW &&
+            if (vx in rightThreshold..windowW && vRight <= windowW &&
                 vy in topBarTop..topBarBottom && vBottom <= topBarBottom + dp(6) &&
                 vw in dp(18)..dp(56) && vh in dp(18)..dp(56)
             ) {
@@ -350,8 +479,17 @@ class HeyboxHookModule : XposedModule() {
         return bestView
     }
 
-    /** 长按按钮弹出菜单：临时收起按钮 */
+    private fun dismissButtonMenu(activity: Activity) {
+        val ref = activeMenuDialogs.remove(activity)
+        try {
+            ref?.get()?.let { if (it.isShowing) it.dismiss() }
+        } catch (_: Throwable) {}
+    }
+
     private fun showButtonMenu(activity: Activity, decorView: ViewGroup) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        dismissButtonMenu(activity)
+
         val density = activity.resources.displayMetrics.density
         fun bdp(v: Int) = (v * density).toInt()
 
@@ -360,39 +498,40 @@ class HeyboxHookModule : XposedModule() {
         val textColor = if (isDark) 0xFFECECEE.toInt() else 0xFF1A1A1A.toInt()
         val text2Color = if (isDark) 0xFF8E9096.toInt() else 0xFF8E8E93.toInt()
 
-        val d = android.app.Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar)
-        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val d = Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar)
+        d.requestWindowFeature(Window.FEATURE_NO_TITLE)
         val outer = FrameLayout(activity).apply {
             setBackgroundColor(Color.parseColor("#80000000"))
             setOnClickListener { d.dismiss() }
         }
-        val card = android.widget.LinearLayout(activity).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 setColor(surfaceColor)
                 cornerRadius = bdp(16).toFloat()
             }
             setPadding(bdp(16), bdp(12), bdp(16), bdp(8))
-            setOnClickListener { }
+            isClickable = true
         }
-        outer.addView(card, FrameLayout.LayoutParams(
-            (activity.resources.displayMetrics.widthPixels * 0.72).toInt(),
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { gravity = Gravity.CENTER })
+        outer.addView(
+            card,
+            FrameLayout.LayoutParams(
+                (activity.resources.displayMetrics.widthPixels * 0.72).toInt(),
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { gravity = Gravity.CENTER }
+        )
 
-        fun item(title: String, action: () -> Unit) {
-            card.addView(TextView(activity).apply {
-                text = title
-                textSize = 15f
-                setTextColor(textColor)
-                setPadding(bdp(8), bdp(12), bdp(8), bdp(12))
-                setOnClickListener { d.dismiss(); action() }
-            })
-        }
-
-        item("临时隐藏悬浮按钮 (重新进帖恢复)") {
-            decorView.findViewWithTag<View>(BTN_TAG)?.let { decorView.removeView(it) }
-        }
+        card.addView(TextView(activity).apply {
+            text = "临时隐藏悬浮按钮 (重新进帖恢复)"
+            textSize = 15f
+            setTextColor(textColor)
+            setPadding(bdp(8), bdp(12), bdp(8), bdp(12))
+            setOnClickListener {
+                d.dismiss()
+                hiddenButtonActivities[activity] = true
+                decorView.findViewWithTag<View>(BTN_TAG)?.let { decorView.removeView(it) }
+            }
+        })
 
         card.addView(TextView(activity).apply {
             text = "取消"
@@ -403,15 +542,27 @@ class HeyboxHookModule : XposedModule() {
             setOnClickListener { d.dismiss() }
         })
 
+        d.setOnDismissListener { activeMenuDialogs.remove(activity) }
         d.setContentView(outer)
         d.window?.apply {
             setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         }
+        activeMenuDialogs[activity] = WeakReference(d)
         d.show()
     }
 
-    private fun getStatusBarHeight(activity: Activity): Int {
+    private fun getTopWindowInset(activity: Activity, decorView: ViewGroup): Int {
+        if (activity.isInMultiWindowMode) return 0
+        val rootInsets = decorView.rootWindowInsets
+        if (rootInsets != null) {
+            return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                rootInsets.getInsets(android.view.WindowInsets.Type.statusBars()).top
+            } else {
+                @Suppress("DEPRECATION")
+                rootInsets.systemWindowInsetTop
+            }
+        }
         val resourceId = activity.resources.getIdentifier("status_bar_height", "dimen", "android")
         return if (resourceId > 0) {
             activity.resources.getDimensionPixelSize(resourceId)
@@ -420,29 +571,21 @@ class HeyboxHookModule : XposedModule() {
         }
     }
 
-    private fun onAiButtonClicked(activity: Activity) {
+    private fun onAiButtonClicked(activity: Activity, overrideLinkId: String = "") {
         try {
-            // 1. 纯内存极速提取基础数据（优先网络层缓存，耗时 < 1ms，零卡顿）
-            val baseData = XiaoheihePostExtractor.extractBasePost(activity)
-            val linkId = if (baseData.linkId.isNotBlank()) {
-                baseData.linkId
-            } else {
-                val extracted = XiaoheiheFingerprintHelper.extractLinkId(activity, null, null)
-                if (extracted.isNotBlank()) {
-                    extracted
-                } else if (baseData.title.isNotBlank()) {
-                    "post_${Math.abs(baseData.title.hashCode())}"
-                } else {
-                    HeyboxDataRepository.lastActiveLinkId
-                }
+            val extracted = XiaoheihePostExtractor.extractBasePost(activity)
+            val linkId = overrideLinkId.ifBlank {
+                extracted.linkId.ifBlank { HeyboxDataRepository.lastActiveLinkId }
             }
-
-            // 2. 立即在主线程弹出 BottomSheet 弹窗（0 毫秒即刻响应，彻底消除点击延迟）
+            val baseData = if (extracted.linkId.isBlank() && linkId.isNotBlank()) {
+                extracted.copy(linkId = linkId)
+            } else {
+                extracted
+            }
             AiSummaryBottomSheet(activity, linkId, baseData).show()
-
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to launch AI summary dialog", e)
-            android.widget.Toast.makeText(activity, "AI 总结启动失败，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "AI 总结启动失败，请稍后重试", Toast.LENGTH_SHORT).show()
         }
     }
 }

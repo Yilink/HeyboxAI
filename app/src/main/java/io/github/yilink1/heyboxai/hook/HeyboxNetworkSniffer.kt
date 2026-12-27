@@ -4,35 +4,53 @@ import android.util.Log
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import java.lang.reflect.Method
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * 通用 OkHttp 响应数据嗅探器（跨版本免疫）
+ * 通用 OkHttp 响应数据嗅探器（跨版本免疫）。
  *
- * 核心机制：
- * 动态识别小黑盒底层 OkHttp 中的 RealCall 执行方法（getResponseWithInterceptorChain / execute 等），
- * 在响应返回瞬间零损耗拷贝 JSON 内容送入 HeyboxDataRepository。
+ * 性能优化与安全边界：
+ * - 缓存所有反射 Method 句柄，避免在宿主每条 HTTP 响应热路径上反复枚举 Class.getMethods()；
+ * - 仅嗅探 GET + 2xx + JSON 响应的目标帖子/评论接口，排除点赞/分享/回复等写操作；
+ * - 插件自身发起的分页/楼中楼请求通过 SnifferSuppression 跳过，避免重复回灌。
  */
 object HeyboxNetworkSniffer {
 
     private const val TAG = "HeyboxAI_Sniffer"
+    private const val MAX_PEEK_BYTES = 2L * 1024L * 1024L
+
+    private class ResponseAccessors(
+        val request: Method?,
+        val code: Method?,
+        val header: Method?,
+        val peekBody: Method?
+    )
+
+    private class RequestAccessors(
+        val url: Method?,
+        val method: Method?
+    )
+
+    private val responseCache = ConcurrentHashMap<Class<*>, ResponseAccessors>()
+    private val requestCache = ConcurrentHashMap<Class<*>, RequestAccessors>()
+    private val bodyStringCache = ConcurrentHashMap<Class<*>, Method>()
+
+    private val MUTATION_PATH_SEGMENTS = setOf(
+        "like", "praise", "share", "report", "collect", "delete", "remove", "reply", "create", "post_comment"
+    )
 
     fun install(module: XposedModule, classLoader: ClassLoader) {
         try {
-            // 兼容 OkHttp 4.x 和 OkHttp 3.x
-            val realCallClass = try {
+            val realCallClass = runCatching {
                 classLoader.loadClass("okhttp3.internal.connection.RealCall")
-            } catch (e: Throwable) {
-                try {
-                    classLoader.loadClass("okhttp3.RealCall")
-                } catch (e2: Throwable) {
-                    null
-                }
-            } ?: run {
+            }.getOrNull() ?: runCatching {
+                classLoader.loadClass("okhttp3.RealCall")
+            }.getOrNull() ?: run {
                 Log.w(TAG, "未找到 okhttp3 RealCall 类")
                 return
             }
 
-            // 寻找执行请求并返回 Response 的核心方法
             val targetMethod = findResponseMethod(realCallClass)
             if (targetMethod == null) {
                 Log.w(TAG, "未在 RealCall 中找到返回 Response 的方法")
@@ -51,8 +69,7 @@ object HeyboxNetworkSniffer {
                     response
                 }
 
-            Log.i(TAG, "成功注入 OkHttp 网络层嗅探器: method=${targetMethod.name}")
-
+            Log.i(TAG, "成功注入 OkHttp 网络层嗅探器: ${realCallClass.name}.${targetMethod.name}")
         } catch (e: Throwable) {
             Log.e(TAG, "安装网络嗅探器失败", e)
         }
@@ -60,62 +77,92 @@ object HeyboxNetworkSniffer {
 
     private fun findResponseMethod(clazz: Class<*>): Method? {
         val methods = clazz.declaredMethods
-        // 1. 优先匹配 getResponseWithInterceptorChain (同步与异步请求最终均汇聚于此)
         for (m in methods) {
             if (m.name.contains("getResponseWithInterceptorChain") && m.parameterCount == 0) {
                 m.isAccessible = true
                 return m
             }
         }
-        // 2. 次级匹配 execute()
         for (m in methods) {
             if (m.name == "execute" && m.parameterCount == 0) {
                 m.isAccessible = true
+                Log.w(TAG, "未找到 getResponseWithInterceptorChain，降级 Hook execute()（异步请求可能无法捕获）")
                 return m
             }
         }
         return null
     }
 
+    private fun getResponseAccessors(rClass: Class<*>): ResponseAccessors =
+        responseCache.computeIfAbsent(rClass) { cls ->
+            val methods = cls.methods
+            ResponseAccessors(
+                request = methods.firstOrNull { it.name == "request" && it.parameterCount == 0 },
+                code = methods.firstOrNull { it.name == "code" && it.parameterCount == 0 },
+                header = methods.firstOrNull {
+                    it.name == "header" && it.parameterCount == 1 && it.parameterTypes[0] == String::class.java
+                },
+                peekBody = methods.firstOrNull {
+                    it.name == "peekBody" && it.parameterCount == 1 && it.parameterTypes[0] == java.lang.Long.TYPE
+                }
+            )
+        }
+
+    private fun getRequestAccessors(reqClass: Class<*>): RequestAccessors =
+        requestCache.computeIfAbsent(reqClass) { cls ->
+            val methods = cls.methods
+            RequestAccessors(
+                url = methods.firstOrNull { it.name == "url" && it.parameterCount == 0 },
+                method = methods.firstOrNull { it.name == "method" && it.parameterCount == 0 }
+            )
+        }
+
+    internal fun isTargetUrl(urlStr: String): Boolean {
+        val path = urlStr.substringBefore('?').lowercase(Locale.ROOT)
+        val segments = path.split('/')
+        if (segments.any { it in MUTATION_PATH_SEGMENTS }) return false
+        return path.contains("api/link/post") ||
+            path.contains("bbs/app/link/tree") ||
+            path.contains("bbs/app/api/news") ||
+            path.contains("bbs/app/link/detail") ||
+            path.contains("comment/sub")
+    }
+
     private fun inspectResponse(response: Any?) {
         if (response == null) return
-        val rClass = response.javaClass
+        val rAcc = getResponseAccessors(response.javaClass)
 
-        // 获取 request -> url
-        val requestMethod = rClass.methods.firstOrNull { it.name == "request" && it.parameterCount == 0 }
-        val requestObj = requestMethod?.invoke(response) ?: return
-        val urlMethod = requestObj.javaClass.methods.firstOrNull { it.name == "url" && it.parameterCount == 0 }
-        val urlObj = urlMethod?.invoke(requestObj) ?: return
-        val urlStr = urlObj.toString()
+        val requestObj = rAcc.request?.invoke(response) ?: return
+        val reqAcc = getRequestAccessors(requestObj.javaClass)
 
-        // 广泛匹配小黑盒帖子与评论各类 API (兼容普通帖、图文帖、资讯帖、长评)
-        val isTarget = urlStr.contains("bbs/app/api/link/post") ||
-                       urlStr.contains("bbs/app/link/tree") ||
-                       urlStr.contains("bbs/app/comment/sub/comments") ||
-                       urlStr.contains("bbs/app/api/news") ||
-                       urlStr.contains("bbs/app/link/detail") ||
-                       urlStr.contains("news/app/api/link/post") ||
-                       urlStr.contains("api/link/post") ||
-                       urlStr.contains("comment/sub")
-        if (!isTarget) {
-            return
+        val httpMethod = reqAcc.method?.invoke(requestObj) as? String
+        if (httpMethod != null && !httpMethod.equals("GET", ignoreCase = true)) return
+
+        val urlStr = reqAcc.url?.invoke(requestObj)?.toString() ?: return
+        if (!isTargetUrl(urlStr)) return
+        if (SnifferSuppression.isUrlSuppressed(urlStr)) return
+
+        val statusCode = rAcc.code?.invoke(response) as? Int
+        if (statusCode != null && statusCode !in 200..299) return
+
+        val contentType = rAcc.header?.invoke(response, "Content-Type") as? String
+        if (!contentType.isNullOrBlank()) {
+            val ctLower = contentType.lowercase(Locale.ROOT)
+            val looksJson = ctLower.contains("json") || ctLower.contains("text/plain")
+            if (!looksJson) return
         }
 
-        // 探测 peekBody 方法（OkHttp 原生支持，零消耗读取指定字节，不影响原有 Stream 消费）
-        val peekBodyMethod = rClass.methods.firstOrNull {
-            it.name == "peekBody" && it.parameterCount == 1 && it.parameterTypes[0] == java.lang.Long.TYPE
+        val peekBodyMethod = rAcc.peekBody ?: return
+        val peekedBody = peekBodyMethod.invoke(response, MAX_PEEK_BYTES) ?: return
+        var stringMethod = bodyStringCache[peekedBody.javaClass]
+        if (stringMethod == null) {
+            stringMethod = peekedBody.javaClass.methods.firstOrNull { it.name == "string" && it.parameterCount == 0 }
+                ?: return
+            bodyStringCache[peekedBody.javaClass] = stringMethod
         }
-
-        if (peekBodyMethod != null) {
-            // 最多 peek 1MB 文本内容
-            val peekedBody = peekBodyMethod.invoke(response, 1024L * 1024L)
-            if (peekedBody != null) {
-                val stringMethod = peekedBody.javaClass.methods.firstOrNull { it.name == "string" && it.parameterCount == 0 }
-                val jsonText = stringMethod?.invoke(peekedBody) as? String
-                if (!jsonText.isNullOrBlank()) {
-                    HeyboxDataRepository.onNetworkResponse(urlStr, jsonText)
-                }
-            }
+        val jsonText = stringMethod.invoke(peekedBody) as? String
+        if (!jsonText.isNullOrBlank()) {
+            HeyboxDataRepository.onNetworkResponse(urlStr, jsonText)
         }
     }
 }

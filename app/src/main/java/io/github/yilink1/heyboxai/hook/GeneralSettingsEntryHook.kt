@@ -21,6 +21,7 @@ import io.github.yilink1.heyboxai.config.AiConfig
 import io.github.yilink1.heyboxai.ui.GlyphDrawable
 import io.github.yilink1.heyboxai.ui.HeyboxSettingsDialog
 import io.github.yilink1.heyboxai.ui.SheetPalette
+import java.lang.ref.WeakReference
 
 /**
  * 在小黑盒「设置 → 通用设置」(GeneralSettingsActivity) 顶部注入原生风格「HeyboxAI 设置」入口卡片。
@@ -35,9 +36,26 @@ object GeneralSettingsEntryHook {
     private const val ENTRY_TAG = "heybox_ai_general_settings_entry"
     private const val HINT_TAG = "heybox_ai_entry_hint"
 
+    @Volatile
+    private var pendingRestoreSourceRef: WeakReference<Activity> = WeakReference(null)
+
+    @Volatile
+    private var pendingRestoreExpireAt: Long = 0L
+
     fun onActivityResumed(activity: Activity) {
         try {
             injectOrRefreshEntry(activity, forceRebuild = false)
+            if (consumeConfigRestore(activity) && !activity.isFinishing && !activity.isDestroyed && !HeyboxSettingsDialog.isShowingFor(activity)) {
+                activity.window?.decorView?.postDelayed({
+                    if (!activity.isFinishing && !activity.isDestroyed && !HeyboxSettingsDialog.isShowingFor(activity)) {
+                        HeyboxSettingsDialog.show(activity) {
+                            val decor = activity.window?.decorView as? ViewGroup
+                            val card = decor?.findViewWithTag<View>(ENTRY_TAG)
+                            if (card != null) refreshModelHint(activity, card)
+                        }
+                    }
+                }, 180L)
+            }
         } catch (e: Throwable) {
             Log.w(TAG, "onResume 注入通用设置入口异常: ${e.message}")
         }
@@ -45,15 +63,33 @@ object GeneralSettingsEntryHook {
 
     fun onActivityConfigChanged(activity: Activity) {
         try {
-            HeyboxSettingsDialog.dismissForActivity(activity)
+            HeyboxSettingsDialog.onActivityConfigChanged(activity)
             injectOrRefreshEntry(activity, forceRebuild = true)
         } catch (_: Throwable) {}
     }
 
     fun onActivityDestroyed(activity: Activity) {
         try {
+            if (activity.isChangingConfigurations && HeyboxSettingsDialog.isShowingFor(activity)) {
+                pendingRestoreSourceRef = WeakReference(activity)
+                pendingRestoreExpireAt = System.currentTimeMillis() + 5_000L
+            }
             HeyboxSettingsDialog.dismissForActivity(activity)
         } catch (_: Throwable) {}
+    }
+
+    private fun consumeConfigRestore(activity: Activity): Boolean {
+        val expireAt = pendingRestoreExpireAt
+        if (expireAt == 0L) return false
+        if (System.currentTimeMillis() > expireAt) {
+            pendingRestoreExpireAt = 0L
+            pendingRestoreSourceRef = WeakReference(null)
+            return false
+        }
+        if (pendingRestoreSourceRef.get() === activity) return false
+        pendingRestoreExpireAt = 0L
+        pendingRestoreSourceRef = WeakReference(null)
+        return true
     }
 
     private fun injectOrRefreshEntry(activity: Activity, forceRebuild: Boolean) {

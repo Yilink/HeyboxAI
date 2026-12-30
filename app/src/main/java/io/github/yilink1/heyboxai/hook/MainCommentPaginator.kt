@@ -47,7 +47,8 @@ object MainCommentPaginator {
         initialComments: List<Any>,
         targetFloors: Int = 100,
         maxPages: Int = 6,
-        totalTimeoutMs: Long = 6500L
+        totalTimeoutMs: Long = 6500L,
+        isCancelled: () -> Boolean = { false }
     ): PaginationResult {
         val startTime = System.currentTimeMillis()
         val deadline = startTime + totalTimeoutMs
@@ -59,6 +60,17 @@ object MainCommentPaginator {
             commentMap[id] = item
         }
         val initialCount = commentMap.size
+
+        if (activity.isFinishing || activity.isDestroyed || isCancelled() || Thread.currentThread().isInterrupted) {
+            return PaginationResult(
+                mergedComments = commentMap.values.toList(),
+                pagesFetched = 0,
+                newFloorsAdded = 0,
+                isCleanCompleted = false,
+                terminationReason = TerminationReason.CANCELLED,
+                totalCostMs = System.currentTimeMillis() - startTime
+            )
+        }
 
         if (maxPages <= 0) {
             return PaginationResult(
@@ -187,7 +199,7 @@ object MainCommentPaginator {
         Log.i(TAG, "开始静默分页: linkId=$linkId, 预算=${totalTimeoutMs}ms, 初始=$initialCount, startPage=$startPageIndex, sort=$sortFilter, ownerOnly=$ownerOnly")
 
         for (step in 0 until maxPages) {
-            if (activity.isFinishing || activity.isDestroyed || Thread.currentThread().isInterrupted) {
+            if (activity.isFinishing || activity.isDestroyed || isCancelled() || Thread.currentThread().isInterrupted) {
                 terminationReason = TerminationReason.CANCELLED
                 break
             }
@@ -222,17 +234,26 @@ object MainCommentPaginator {
 
             try {
                 resultModel = invokePaginateSuppressed(repo, paginateMethod, args, classLoader, singleRequestTimeout)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                terminationReason = TerminationReason.CANCELLED
+                break
             } catch (t: Throwable) {
                 requestError = t
+            }
+
+            if (isCancelled() || Thread.currentThread().isInterrupted) {
+                terminationReason = TerminationReason.CANCELLED
+                break
             }
 
             // 偶发失败重试一次：先检查预算与取消状态，再抖动休眠；403/429 不重试直接熔断
             if ((requestError != null || resultModel == null) && !RequestGuard.isRateLimitOrBlocked(requestError)) {
                 val budgetBeforeRetry = deadline - System.currentTimeMillis()
-                if (budgetBeforeRetry > 2000L && !activity.isFinishing && !activity.isDestroyed && !Thread.currentThread().isInterrupted) {
+                if (budgetBeforeRetry > 2000L && !activity.isFinishing && !activity.isDestroyed && !isCancelled() && !Thread.currentThread().isInterrupted) {
                     if (RequestGuard.sleepJitter(400L, 800L)) {
                         val retryBudget = deadline - System.currentTimeMillis()
-                        if (retryBudget > 1200L && !activity.isFinishing && !activity.isDestroyed) {
+                        if (retryBudget > 1200L && !activity.isFinishing && !activity.isDestroyed && !isCancelled() && !Thread.currentThread().isInterrupted) {
                             try {
                                 requestError = null
                                 resultModel = invokePaginateSuppressed(
@@ -242,15 +263,27 @@ object MainCommentPaginator {
                                     classLoader,
                                     retryBudget.coerceAtMost(8000L)
                                 )
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                terminationReason = TerminationReason.CANCELLED
+                                break
                             } catch (t: Throwable) {
                                 requestError = t
                             }
+                        } else if (isCancelled() || Thread.currentThread().isInterrupted) {
+                            terminationReason = TerminationReason.CANCELLED
+                            break
                         }
                     } else {
                         terminationReason = TerminationReason.CANCELLED
                         break
                     }
                 }
+            }
+
+            if (isCancelled() || Thread.currentThread().isInterrupted) {
+                terminationReason = TerminationReason.CANCELLED
+                break
             }
 
             val pageCost = System.currentTimeMillis() - pageFetchStart

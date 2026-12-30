@@ -208,13 +208,17 @@ object XiaoheihePostExtractor {
         baseData: ExtractedData,
         scope: SummaryScope = SummaryScope.ALL_LOADED,
         targetMaxFloors: Int = 500,
-        filterSpam: Boolean = AiConfig.isFilterSpamEnabled(activity)
+        filterSpam: Boolean = AiConfig.isFilterSpamEnabled(activity),
+        isCancelled: () -> Boolean = { false }
     ): ExtractedData {
         if (scope == SummaryScope.MAIN_ONLY) {
             return baseData.copy(
                 completenessReport = CompletenessReportBuilder.build(scope, null, null, 0),
                 extractedScope = scope
             )
+        }
+        if (isCancelled() || Thread.currentThread().isInterrupted) {
+            return baseData
         }
 
         val baseComments = baseData.baseComments
@@ -235,12 +239,20 @@ object XiaoheihePostExtractor {
                 initialComments = baseComments,
                 targetFloors = plan.targetFloors,
                 maxPages = plan.maxPages,
-                totalTimeoutMs = plan.paginationTimeoutMs
+                totalTimeoutMs = plan.paginationTimeoutMs,
+                isCancelled = isCancelled
             )
             paginationResult = result
             result.mergedComments
         } else {
             baseComments
+        }
+
+        val cancelledAfterPagination = isCancelled() ||
+            Thread.currentThread().isInterrupted ||
+            paginationResult?.terminationReason == MainCommentPaginator.TerminationReason.CANCELLED
+        if (cancelledAfterPagination) {
+            return baseData
         }
 
         val floorsToEnrich = if (scope == SummaryScope.ALL_LOADED || !preserveOrder) {
@@ -254,7 +266,8 @@ object XiaoheihePostExtractor {
                 activity = activity,
                 mainFloors = floorsToEnrich,
                 maxFloors = plan.subFloorsLimit,
-                timeoutMs = plan.enrichTimeoutMs
+                timeoutMs = plan.enrichTimeoutMs,
+                isCancelled = isCancelled
             )
         } else {
             Pair(emptyMap(), SubCommentEnricher.EnrichmentResult(0, 0, 0, true))

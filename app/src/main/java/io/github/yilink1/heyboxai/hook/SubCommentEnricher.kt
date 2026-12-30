@@ -8,6 +8,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -78,8 +79,12 @@ object SubCommentEnricher {
         activity: Activity,
         mainFloors: List<Any>,
         maxFloors: Int = 20,
-        timeoutMs: Long = 3500L
+        timeoutMs: Long = 3500L,
+        isCancelled: () -> Boolean = { false }
     ): Pair<Map<String, List<EnrichedReply>>, EnrichmentResult> {
+        if (isCancelled() || Thread.currentThread().isInterrupted || activity.isFinishing || activity.isDestroyed) {
+            return Pair(emptyMap(), EnrichmentResult(0, 0, 0, false))
+        }
         val classLoader = activity.classLoader
         val enrichedMap = ConcurrentHashMap<String, List<EnrichedReply>>()
 
@@ -179,14 +184,15 @@ object SubCommentEnricher {
         val abandoned = AtomicBoolean(false)
         val successfullyEnrichedCount = AtomicInteger(0)
         val totalAddedCount = AtomicInteger(0)
+        val futures = ArrayList<Future<*>>(targetFloors.size)
 
         for (target in targetFloors) {
-            workerExecutor.execute {
+            val future = workerExecutor.submit {
                 try {
                     val act = activityRef.get()
-                    if (act == null || abandoned.get() || guard.tripped || act.isFinishing || act.isDestroyed) {
+                    if (act == null || abandoned.get() || isCancelled() || guard.tripped || act.isFinishing || act.isDestroyed) {
                         enrichedMap[target.commentId] = target.initialReplies
-                        return@execute
+                        return@submit
                     }
 
                     val cached = getCachedFloor(target.commentId)
@@ -194,7 +200,7 @@ object SubCommentEnricher {
                         enrichedMap[target.commentId] = cached
                         successfullyEnrichedCount.incrementAndGet()
                         totalAddedCount.addAndGet((cached.size - target.initialReplies.size).coerceAtLeast(0))
-                        return@execute
+                        return@submit
                     }
 
                     val outcome = fetchFloorSubCommentsWithPaging(
@@ -208,29 +214,44 @@ object SubCommentEnricher {
                         deadline = deadline,
                         guard = guard,
                         requestBudget = requestBudget,
-                        abandoned = abandoned
+                        abandoned = abandoned,
+                        isCancelled = isCancelled
                     )
 
                     enrichedMap[target.commentId] = outcome.replies
 
-                    if (outcome.completedCleanly && !outcome.hitBudgetLimit && !guard.tripped && !abandoned.get()) {
+                    if (outcome.completedCleanly && !outcome.hitBudgetLimit && !guard.tripped && !abandoned.get() && !isCancelled()) {
                         floorCache.put(target.commentId, CacheEntry(outcome.replies, System.currentTimeMillis()))
                         successfullyEnrichedCount.incrementAndGet()
                     }
                     val added = (outcome.replies.size - target.initialReplies.size).coerceAtLeast(0)
                     totalAddedCount.addAndGet(added)
                 } catch (e: Throwable) {
-                    Log.w(TAG, "楼层 ${target.commentId} 补齐异常，降级保留初始预览: ${e.message}")
+                    if (e is InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    } else {
+                        Log.w(TAG, "楼层 ${target.commentId} 补齐异常，降级保留初始预览: ${e.message}")
+                    }
                     enrichedMap[target.commentId] = target.initialReplies
                 } finally {
                     latch.countDown()
                 }
             }
+            futures.add(future)
         }
 
         val remainingAwait = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
-        val completedInTime = latch.await(remainingAwait, TimeUnit.MILLISECONDS)
-        if (!completedInTime) abandoned.set(true)
+        val completedInTime = try {
+            latch.await(remainingAwait, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            abandoned.set(true)
+            Thread.currentThread().interrupt()
+            false
+        }
+        if (!completedInTime || isCancelled()) {
+            abandoned.set(true)
+            futures.forEach { it.cancel(true) }
+        }
         if (guard.tripped) {
             Log.w(TAG, "楼中楼补齐触发熔断，剩余楼层保留预览")
         }
@@ -242,6 +263,8 @@ object SubCommentEnricher {
         val finalSuccess = successfullyEnrichedCount.get()
         val finalAdded = totalAddedCount.get()
         val isFullyCompleted = completedInTime &&
+            !abandoned.get() &&
+            !isCancelled() &&
             !guard.tripped &&
             (totalFoldedFloorsFound == targetFloors.size) &&
             (finalSuccess == targetFloors.size)
@@ -270,7 +293,8 @@ object SubCommentEnricher {
         deadline: Long,
         guard: RequestGuard.Breaker,
         requestBudget: AtomicInteger,
-        abandoned: AtomicBoolean
+        abandoned: AtomicBoolean,
+        isCancelled: () -> Boolean
     ): FloorFetchOutcome {
         val replyMap = LinkedHashMap<String, EnrichedReply>(initialReplies.size + 16)
         for (r in initialReplies) {
@@ -285,7 +309,7 @@ object SubCommentEnricher {
 
         while (page <= maxPages) {
             val act = activityRef.get()
-            if (act == null || guard.tripped || abandoned.get() || act.isFinishing || act.isDestroyed || Thread.currentThread().isInterrupted) {
+            if (act == null || guard.tripped || abandoned.get() || isCancelled() || act.isFinishing || act.isDestroyed || Thread.currentThread().isInterrupted) {
                 break
             }
             val remainingMs = deadline - System.currentTimeMillis()
@@ -298,7 +322,7 @@ object SubCommentEnricher {
 
             if (!RequestGuard.sleepJitter(80L, 200L)) break
             val actAfterSleep = activityRef.get()
-            if (actAfterSleep == null || guard.tripped || abandoned.get() || actAfterSleep.isFinishing || actAfterSleep.isDestroyed) {
+            if (actAfterSleep == null || guard.tripped || abandoned.get() || isCancelled() || actAfterSleep.isFinishing || actAfterSleep.isDestroyed) {
                 break
             }
 
@@ -314,9 +338,15 @@ object SubCommentEnricher {
                         timeoutMs = singleTimeout
                     )
                 }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
             } catch (t: Throwable) {
                 failure = t
                 null
+            }
+            if (abandoned.get() || isCancelled() || Thread.currentThread().isInterrupted) {
+                break
             }
             if (subCommentsObj == null) {
                 guard.onFailure(failure)

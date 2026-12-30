@@ -203,14 +203,24 @@ internal class SheetUiKit(
 
         val card = object : LinearLayout(activity) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val availW = View.MeasureSpec.getSize(widthMeasureSpec)
+                val wSpec = if (availW > 0) {
+                    val targetW = (availW * widthFraction).toInt()
+                        .coerceAtMost(dp(520))
+                        .coerceAtLeast(dp(200).coerceAtMost(availW))
+                    View.MeasureSpec.makeMeasureSpec(targetW, View.MeasureSpec.EXACTLY)
+                } else {
+                    widthMeasureSpec
+                }
                 val availH = View.MeasureSpec.getSize(heightMeasureSpec)
-                val clampedSpec = if (availH > 0) {
-                    val maxH = (availH * maxHeightFraction).toInt().coerceAtLeast(dp(200))
+                val hSpec = if (availH > 0) {
+                    val maxH = (availH * maxHeightFraction).toInt()
+                        .coerceAtLeast(dp(200).coerceAtMost(availH))
                     View.MeasureSpec.makeMeasureSpec(maxH, View.MeasureSpec.AT_MOST)
                 } else {
                     heightMeasureSpec
                 }
-                super.onMeasure(widthMeasureSpec, clampedSpec)
+                super.onMeasure(wSpec, hSpec)
             }
         }.apply {
             orientation = LinearLayout.VERTICAL
@@ -221,9 +231,10 @@ internal class SheetUiKit(
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
 
-        val screenW = activity.resources.displayMetrics.widthPixels
-        val cardW = (screenW * widthFraction).toInt().coerceAtMost(dp(520))
-        val cardLp = FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        val cardLp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
             gravity = Gravity.CENTER
             topMargin = dp(12)
             bottomMargin = dp(12)

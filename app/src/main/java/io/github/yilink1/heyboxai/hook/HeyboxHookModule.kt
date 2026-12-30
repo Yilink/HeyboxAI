@@ -77,6 +77,37 @@ class HeyboxHookModule : XposedModule() {
             return targetId
         }
 
+        private data class ConfigRestoreState(
+            val activityClassName: String,
+            val linkId: String,
+            val sourceRef: WeakReference<Activity>,
+            val expireAtMs: Long
+        )
+
+        @Volatile
+        private var pendingConfigRestore: ConfigRestoreState? = null
+
+        private fun requestConfigRecreateRestore(sourceActivity: Activity, linkId: String) {
+            pendingConfigRestore = ConfigRestoreState(
+                activityClassName = sourceActivity.javaClass.name,
+                linkId = linkId,
+                sourceRef = WeakReference(sourceActivity),
+                expireAtMs = System.currentTimeMillis() + 5_000L
+            )
+        }
+
+        private fun consumeConfigRecreateRestore(act: Activity): ConfigRestoreState? {
+            val state = pendingConfigRestore ?: return null
+            if (System.currentTimeMillis() > state.expireAtMs) {
+                pendingConfigRestore = null
+                return null
+            }
+            if (state.sourceRef.get() === act) return null
+            if (state.activityClassName != act.javaClass.name) return null
+            pendingConfigRestore = null
+            return state
+        }
+
         private fun consumePendingAutoOpenLinkId(act: Activity): String? {
             val targetId = peekPendingAutoOpenLinkId(act) ?: return null
             clearPendingAutoOpenAi()
@@ -152,7 +183,18 @@ class HeyboxHookModule : XposedModule() {
                                                 if (hiddenButtonActivities[act] != true) {
                                                     injectAiButton(act)
                                                 }
-                                                if (peekPendingAutoOpenLinkId(act) != null) {
+                                                val configRestore = consumeConfigRecreateRestore(act)
+                                                if (configRestore != null) {
+                                                    mainHandler.postDelayed({
+                                                        if (!act.isFinishing && !act.isDestroyed && !AiSummaryBottomSheet.isShowingFor(act)) {
+                                                            onAiButtonClicked(
+                                                                act,
+                                                                overrideLinkId = configRestore.linkId,
+                                                                bypassThrottle = true
+                                                            )
+                                                        }
+                                                    }, 180L)
+                                                } else if (peekPendingAutoOpenLinkId(act) != null) {
                                                     mainHandler.postDelayed({
                                                         if (!act.isFinishing && !act.isDestroyed && act.hasWindowFocus()) {
                                                             val targetId = consumePendingAutoOpenLinkId(act)
@@ -191,8 +233,8 @@ class HeyboxHookModule : XposedModule() {
                                         mainHandler.post {
                                             try {
                                                 dismissButtonMenu(act)
-                                                HeyboxSettingsDialog.dismissForActivity(act)
-                                                AiSummaryBottomSheet.dismissForActivity(act)
+                                                HeyboxSettingsDialog.onActivityConfigChanged(act)
+                                                AiSummaryBottomSheet.onActivityConfigChanged(act)
                                                 val decorView = act.window?.decorView as? ViewGroup
                                                 decorView?.findViewWithTag<View>(BTN_TAG)?.let { decorView.removeView(it) }
                                                 if (hiddenButtonActivities[act] != true) {
@@ -221,6 +263,12 @@ class HeyboxHookModule : XposedModule() {
                                     }
                                     isTargetPostActivity(act, postActivityClasses) -> {
                                         try {
+                                            if (act.isChangingConfigurations) {
+                                                val showingLinkId = AiSummaryBottomSheet.getShowingLinkIdFor(act)
+                                                if (showingLinkId != null) {
+                                                    requestConfigRecreateRestore(act, showingLinkId)
+                                                }
+                                            }
                                             dismissButtonMenu(act)
                                             HeyboxSettingsDialog.dismissForActivity(act)
                                             AiSummaryBottomSheet.dismissForActivity(act)
@@ -407,6 +455,12 @@ class HeyboxHookModule : XposedModule() {
                     positionAiButtonNextToShare(activity, decorView, aiBtn, btnW, btnH)
                 }
             }, 150)
+
+            decorView.postDelayed({
+                if (aiBtn.parent != null && !activity.isFinishing && !activity.isDestroyed) {
+                    positionAiButtonNextToShare(activity, decorView, aiBtn, btnW, btnH)
+                }
+            }, 450)
         }
     }
 
@@ -571,7 +625,11 @@ class HeyboxHookModule : XposedModule() {
         }
     }
 
-    private fun onAiButtonClicked(activity: Activity, overrideLinkId: String = "") {
+    private fun onAiButtonClicked(
+        activity: Activity,
+        overrideLinkId: String = "",
+        bypassThrottle: Boolean = false
+    ) {
         try {
             val extracted = XiaoheihePostExtractor.extractBasePost(activity)
             val linkId = overrideLinkId.ifBlank {
@@ -582,7 +640,7 @@ class HeyboxHookModule : XposedModule() {
             } else {
                 extracted
             }
-            AiSummaryBottomSheet(activity, linkId, baseData).show()
+            AiSummaryBottomSheet(activity, linkId, baseData).show(bypassThrottle = bypassThrottle)
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to launch AI summary dialog", e)
             Toast.makeText(activity, "AI 总结启动失败，请稍后重试", Toast.LENGTH_SHORT).show()

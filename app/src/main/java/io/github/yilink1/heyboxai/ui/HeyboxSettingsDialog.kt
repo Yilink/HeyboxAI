@@ -85,6 +85,7 @@ class HeyboxSettingsDialog private constructor(
         private const val TAG = "HeyboxAI_Settings"
         private var activeDialogRef = WeakReference<Dialog>(null)
         private var activeOwnerRef = WeakReference<Activity>(null)
+        private var activeInstanceRef = WeakReference<HeyboxSettingsDialog>(null)
 
         fun show(
             activity: Activity,
@@ -107,6 +108,21 @@ class HeyboxSettingsDialog private constructor(
         fun isShowingFor(owner: Activity): Boolean =
             activeOwnerRef.get() === owner && activeDialogRef.get()?.isShowing == true
 
+        /**
+         * 宿主配置变更（小窗/分屏/旋屏/深浅色切换）通知：
+         * 非深浅色变化保留设置窗口并刷新安全区；深浅色变化时关闭旧配色弹窗避免主题错位。
+         */
+        fun onActivityConfigChanged(owner: Activity) {
+            if (activeOwnerRef.get() !== owner) return
+            val instance = activeInstanceRef.get() ?: return
+            if (!instance.isAlive()) return
+            if (instance.pal.dark != AiSummaryBottomSheet.isNightMode(owner)) {
+                dismissCurrent()
+                return
+            }
+            instance.onHostConfigurationChanged()
+        }
+
         fun dismissForActivity(owner: Activity) {
             if (activeOwnerRef.get() === owner) {
                 dismissCurrent()
@@ -122,6 +138,7 @@ class HeyboxSettingsDialog private constructor(
             } catch (ignored: Throwable) {}
             activeDialogRef.clear()
             activeOwnerRef.clear()
+            activeInstanceRef.clear()
         }
 
         private val MD_HEADER_REGEX = Regex("""(?m)^#{1,6}\s*""")
@@ -234,6 +251,7 @@ class HeyboxSettingsDialog private constructor(
     private val childDialogs = mutableListOf<Dialog>()
     private val routeStack = ArrayDeque<Route>()
     private lateinit var dialog: Dialog
+    private lateinit var rootContainer: FrameLayout
     private lateinit var pageContainer: FrameLayout
     private var topInsetPx = 0
     private var navBottomInsetPx = 0
@@ -361,6 +379,7 @@ class HeyboxSettingsDialog private constructor(
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
+        rootContainer = root
         pageContainer = FrameLayout(activity).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -459,12 +478,14 @@ class HeyboxSettingsDialog private constructor(
             if (activeDialogRef.get() == dialog) {
                 activeDialogRef.clear()
                 activeOwnerRef.clear()
+                activeInstanceRef.clear()
             }
             onDismissCallback?.invoke()
         }
 
         activeDialogRef = WeakReference(dialog)
         activeOwnerRef = WeakReference(activity)
+        activeInstanceRef = WeakReference(this)
         routeStack.clear()
         if (initialRoute !is Route.Home) {
             routeStack.addLast(Route.Home)
@@ -478,6 +499,14 @@ class HeyboxSettingsDialog private constructor(
             routeJob.cancel()
             activeDialogRef.clear()
             activeOwnerRef.clear()
+            activeInstanceRef.clear()
+        }
+    }
+
+    private fun onHostConfigurationChanged() {
+        if (!isAlive()) return
+        if (::rootContainer.isInitialized) {
+            rootContainer.requestApplyInsets()
         }
     }
 
@@ -3533,11 +3562,13 @@ class HeyboxSettingsDialog private constructor(
     // ==================== 系统栏高度兜底 ====================
 
     private fun resolveStatusBarHeight(): Int {
+        if (activity.isInMultiWindowMode) return 0
         val id = activity.resources.getIdentifier("status_bar_height", "dimen", "android")
         return if (id > 0) activity.resources.getDimensionPixelSize(id) else dp(28)
     }
 
     private fun resolveNavBarHeight(): Int {
+        if (activity.isInMultiWindowMode) return 0
         val id = activity.resources.getIdentifier("navigation_bar_height", "dimen", "android")
         return if (id > 0) activity.resources.getDimensionPixelSize(id) else 0
     }

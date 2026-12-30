@@ -3,6 +3,7 @@ package io.github.yilink1.heyboxai.ui
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
@@ -55,9 +56,38 @@ class AiSummaryBottomSheet(
 
         private var activeDialogRef = WeakReference<Dialog>(null)
         private var activeOwnerRef = WeakReference<Activity>(null)
+        private var activeSheetRef = WeakReference<AiSummaryBottomSheet>(null)
         private var lastShowElapsedMs = 0L
 
         fun isNightMode(activity: Activity): Boolean = SheetPalette.isNightMode(activity)
+
+        fun isShowingFor(owner: Activity): Boolean =
+            activeOwnerRef.get() === owner && activeDialogRef.get()?.isShowing == true
+
+        /**
+         * 若指定 Activity 当前正展示 AI 面板，返回其绑定的 linkId（可能为空串）；未展示返回 null。
+         */
+        fun getShowingLinkIdFor(owner: Activity): String? {
+            if (!isShowingFor(owner)) return null
+            return activeSheetRef.get()?.linkId
+        }
+
+        /**
+         * 宿主配置变更（小窗/分屏/尺寸变化/旋屏/深浅色切换）通知：
+         * - 小窗、分屏、旋屏等非深浅色变化：保留弹窗并动态刷新留白与安全区，不再强制关闭；
+         * - 深浅色模式变化：若当前未在生成，关闭旧配色弹窗避免主题错位；若正在生成则保留直至结束。
+         */
+        fun onActivityConfigChanged(owner: Activity) {
+            if (activeOwnerRef.get() !== owner) return
+            val sheet = activeSheetRef.get() ?: return
+            if (!sheet.isSheetUiAlive()) return
+            val nightChanged = sheet.pal.dark != isNightMode(owner)
+            if (nightChanged && !sheet.controller.generating) {
+                dismissCurrent()
+                return
+            }
+            sheet.onHostConfigurationChanged()
+        }
 
         fun dismissForActivity(owner: Activity) {
             if (activeOwnerRef.get() === owner) {
@@ -74,6 +104,7 @@ class AiSummaryBottomSheet(
             } catch (_: Throwable) {}
             activeDialogRef.clear()
             activeOwnerRef.clear()
+            activeSheetRef.clear()
         }
     }
 
@@ -117,6 +148,7 @@ class AiSummaryBottomSheet(
     private var activeVelocityTracker: VelocityTracker? = null
     private var preDrawListener: ViewTreeObserver.OnPreDrawListener? = null
     private var headerDividerVisible = false
+    private var lastTopSystemInset = 0
 
     private fun hasVisibleChildDialog(): Boolean =
         childDialogs.any { it.isShowing } || HeyboxSettingsDialog.isShowingFor(activity)
@@ -137,9 +169,9 @@ class AiSummaryBottomSheet(
     private val sendArrowDrawable by lazy { GlyphDrawable(GlyphDrawable.Kind.ARROW_UP, pal.primaryBtnText) }
     private val sendStopDrawable by lazy { GlyphDrawable(GlyphDrawable.Kind.STOP, pal.primaryBtnText) }
 
-    fun show() {
+    fun show(bypassThrottle: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
-        if (now - lastShowElapsedMs < 450L) return
+        if (!bypassThrottle && now - lastShowElapsedMs < 450L) return
         if (activity.isFinishing || activity.isDestroyed) return
 
         dismissCurrent()
@@ -164,6 +196,7 @@ class AiSummaryBottomSheet(
             if (activeDialogRef.get() == dialog) {
                 activeDialogRef.clear()
                 activeOwnerRef.clear()
+                activeSheetRef.clear()
             }
             preDrawListener?.let { listener ->
                 if (::sheetView.isInitialized) {
@@ -209,6 +242,7 @@ class AiSummaryBottomSheet(
             lastShowElapsedMs = SystemClock.elapsedRealtime()
             activeDialogRef = WeakReference(dialog)
             activeOwnerRef = WeakReference(activity)
+            activeSheetRef = WeakReference(this)
             controller.loadSessionIntoView()
         } catch (e: Throwable) {
             Log.e(TAG, "dialog.show failed", e)
@@ -219,6 +253,7 @@ class AiSummaryBottomSheet(
             controller.destroy()
             activeDialogRef.clear()
             activeOwnerRef.clear()
+            activeSheetRef.clear()
         }
     }
 
@@ -464,6 +499,42 @@ class AiSummaryBottomSheet(
         openSettingsDialog(HeyboxSettingsDialog.Route.Providers)
     }
 
+    private fun computeDefaultTopMargin(containerHeightPx: Int = 0): Int {
+        val isLandscape = activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (isLandscape || activity.isInMultiWindowMode) {
+            // 横屏与小窗/分屏模式下空间紧凑，收紧顶部留白避免小窗有效阅读区过窄
+            return ui.dp(12)
+        }
+        val refHeight = containerHeightPx.takeIf { it > 0 }
+            ?: activity.resources.displayMetrics.heightPixels
+        // 还原原版 10% 屏高顶部留白
+        return (refHeight * 0.10).toInt()
+    }
+
+    private fun updateSheetTopMargin(topSysInset: Int = lastTopSystemInset) {
+        if (!::sheetView.isInitialized || !::rootView.isInitialized) return
+        val lp = sheetView.layoutParams as? FrameLayout.LayoutParams ?: return
+        val desiredTop = maxOf(computeDefaultTopMargin(rootView.height), topSysInset + ui.dp(8))
+        if (lp.topMargin != desiredTop) {
+            lp.topMargin = desiredTop
+            sheetView.layoutParams = lp
+        }
+    }
+
+    private fun onHostConfigurationChanged() {
+        if (!isSheetUiAlive() || !::rootView.isInitialized || !::sheetView.isInitialized) return
+        if (activity.isInMultiWindowMode) {
+            lastTopSystemInset = 0
+        }
+        updateSheetTopMargin()
+        rootView.requestApplyInsets()
+        childDialogs.toList().forEach { d ->
+            if (d.isShowing) {
+                runCatching { d.window?.decorView?.requestApplyInsets() }
+            }
+        }
+    }
+
     // ==================== 视图构建 ====================
 
     private fun createView(): View {
@@ -484,22 +555,23 @@ class AiSummaryBottomSheet(
         }
         sheetView = sheetLayout
 
-        val isLandscape = activity.resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-        val defaultTopMargin = if (isLandscape) {
-            ui.dp(12)
-        } else {
-            // 还原原版 10% 屏高顶部留白
-            (activity.resources.displayMetrics.heightPixels * 0.10).toInt()
-        }
-
         val sheetLp = FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         ).apply {
             gravity = Gravity.BOTTOM
-            topMargin = defaultTopMargin
+            topMargin = computeDefaultTopMargin()
         }
         outerContainer.addView(sheetLayout, sheetLp)
+
+        // 窗口尺寸改变（小窗缩放、分屏切换、旋屏）时动态更新顶部留白
+        outerContainer.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            val hChanged = (bottom - top) != (oldBottom - oldTop)
+            val wChanged = (right - left) != (oldRight - oldLeft)
+            if (hChanged || wChanged) {
+                outerContainer.post { updateSheetTopMargin() }
+            }
+        }
 
         // 统一 API 26-35 安全区与软键盘适配（显式消费 insets 防止 API 30-34 双重键盘留白）
         outerContainer.setOnApplyWindowInsetsListener { _, insets ->
@@ -514,12 +586,8 @@ class AiSummaryBottomSheet(
                 bottomInset = maxOf(sys.bottom, ime.bottom)
                 leftSys = sys.left
                 rightSys = sys.right
-                val lp = sheetLayout.layoutParams as FrameLayout.LayoutParams
-                val desiredTop = maxOf(defaultTopMargin, topSys + ui.dp(8))
-                if (lp.topMargin != desiredTop) {
-                    lp.topMargin = desiredTop
-                    sheetLayout.layoutParams = lp
-                }
+                lastTopSystemInset = topSys
+                updateSheetTopMargin(topSys)
                 sheetLayout.setPadding(leftSys, ui.dp(4), rightSys, ui.dp(10) + bottomInset)
                 WindowInsets.CONSUMED
             } else {
@@ -531,12 +599,8 @@ class AiSummaryBottomSheet(
                 leftSys = insets.systemWindowInsetLeft
                 @Suppress("DEPRECATION")
                 rightSys = insets.systemWindowInsetRight
-                val lp = sheetLayout.layoutParams as FrameLayout.LayoutParams
-                val desiredTop = maxOf(defaultTopMargin, topSys + ui.dp(8))
-                if (lp.topMargin != desiredTop) {
-                    lp.topMargin = desiredTop
-                    sheetLayout.layoutParams = lp
-                }
+                lastTopSystemInset = topSys
+                updateSheetTopMargin(topSys)
                 sheetLayout.setPadding(leftSys, ui.dp(4), rightSys, ui.dp(10) + bottomInset)
                 @Suppress("DEPRECATION")
                 insets.consumeSystemWindowInsets()

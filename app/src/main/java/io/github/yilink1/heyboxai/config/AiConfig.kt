@@ -6,6 +6,7 @@ import com.google.gson.Gson
 import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import io.github.yilink1.heyboxai.ai.AiUrlNormalizer
+import io.github.yilink1.heyboxai.hook.SummaryScope
 import java.util.Locale
 import java.util.UUID
 
@@ -21,6 +22,7 @@ class AiConfigStore(private val store: KeyValueStore) {
         const val KEY_API_KEY = "api_key"
         const val KEY_MODEL = "model_name"
         const val KEY_MAX_FLOORS = "max_floors"
+        const val KEY_DEFAULT_SCOPE = "default_summary_scope"
         const val KEY_SYSTEM_PROMPT = "system_prompt"
         const val KEY_SYSTEM_PROMPT_USER_EDITED = "system_prompt_user_edited"
         const val KEY_SYSTEM_PROMPT_MIGRATED_V2 = "system_prompt_migrated_v2"
@@ -39,6 +41,7 @@ class AiConfigStore(private val store: KeyValueStore) {
         const val DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
         const val DEFAULT_MODEL = "deepseek-chat"
         const val DEFAULT_MAX_FLOORS = 200
+        val DEFAULT_SUMMARY_SCOPE: SummaryScope = SummaryScope.TOP_50
         const val MIN_MAX_FLOORS = 30
         const val MAX_MAX_FLOORS = 500
         const val DEFAULT_MAX_HISTORY_COUNT = 50
@@ -107,6 +110,7 @@ class AiConfigStore(private val store: KeyValueStore) {
                 ?: store.getString(KEY_MODEL, DEFAULT_MODEL).trim().ifBlank { DEFAULT_MODEL }
         }
         val maxFloors = getMaxFloors()
+        val defaultScope = getDefaultSummaryScope()
         val promptRaw = store.getString(KEY_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT).trim()
         val prompt = promptRaw.ifBlank { DEFAULT_SYSTEM_PROMPT }
 
@@ -115,6 +119,7 @@ class AiConfigStore(private val store: KeyValueStore) {
             apiKey = apiKey,
             model = model,
             maxFloors = maxFloors,
+            defaultScope = defaultScope,
             systemPrompt = prompt,
             showReasoning = isShowReasoningEnabled(),
             visionEnabled = isVisionEnabled(),
@@ -467,6 +472,17 @@ class AiConfigStore(private val store: KeyValueStore) {
         }
     }
 
+    fun getDefaultSummaryScope(): SummaryScope {
+        val raw = store.getString(KEY_DEFAULT_SCOPE, DEFAULT_SUMMARY_SCOPE.name).trim()
+        return SummaryScope.values().firstOrNull { it.name == raw } ?: DEFAULT_SUMMARY_SCOPE
+    }
+
+    fun setDefaultSummaryScope(scope: SummaryScope) {
+        store.edit {
+            putString(KEY_DEFAULT_SCOPE, scope.name)
+        }
+    }
+
     fun isShowReasoningEnabled(): Boolean =
         store.getBoolean(KEY_SHOW_REASONING, true)
 
@@ -583,6 +599,7 @@ object AiConfig {
     const val DEFAULT_BASE_URL = AiConfigStore.DEFAULT_BASE_URL
     const val DEFAULT_MODEL = AiConfigStore.DEFAULT_MODEL
     const val DEFAULT_MAX_FLOORS = AiConfigStore.DEFAULT_MAX_FLOORS
+    val DEFAULT_SUMMARY_SCOPE: SummaryScope = AiConfigStore.DEFAULT_SUMMARY_SCOPE
     const val MODULE_VERSION = AiConfigStore.MODULE_VERSION
     const val REPO_URL = AiConfigStore.REPO_URL
     const val DEFAULT_SYSTEM_PROMPT = AiConfigStore.DEFAULT_SYSTEM_PROMPT
@@ -594,6 +611,7 @@ object AiConfig {
         val apiKey: String = "",
         val model: String = DEFAULT_MODEL,
         val maxFloors: Int = DEFAULT_MAX_FLOORS,
+        val defaultScope: SummaryScope = DEFAULT_SUMMARY_SCOPE,
         val systemPrompt: String = DEFAULT_SYSTEM_PROMPT,
         val showReasoning: Boolean = true,
         val visionEnabled: Boolean = false,
@@ -641,6 +659,8 @@ object AiConfig {
 
     fun getMaxFloors(context: Context): Int = store(context).getMaxFloors()
     fun setMaxFloors(context: Context, floors: Int) = store(context).setMaxFloors(floors)
+    fun getDefaultSummaryScope(context: Context): SummaryScope = store(context).getDefaultSummaryScope()
+    fun setDefaultSummaryScope(context: Context, scope: SummaryScope) = store(context).setDefaultSummaryScope(scope)
     fun isShowReasoningEnabled(context: Context): Boolean = store(context).isShowReasoningEnabled()
     fun setShowReasoningEnabled(context: Context, enabled: Boolean) = store(context).setShowReasoningEnabled(enabled)
     fun isVisionEnabled(context: Context): Boolean = store(context).isVisionEnabled()

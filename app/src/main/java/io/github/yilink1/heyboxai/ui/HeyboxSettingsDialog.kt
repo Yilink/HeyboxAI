@@ -41,6 +41,7 @@ import io.github.yilink1.heyboxai.ai.AiClient
 import io.github.yilink1.heyboxai.ai.AiUrlNormalizer
 import io.github.yilink1.heyboxai.config.AiConfig
 import io.github.yilink1.heyboxai.hook.HeyboxHookModule
+import io.github.yilink1.heyboxai.hook.SummaryScope
 import io.github.yilink1.heyboxai.hook.XiaoheiheFingerprintHelper
 import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -2468,6 +2469,43 @@ class HeyboxSettingsDialog private constructor(
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(60)
                 setPadding(dp(18), dp(14), dp(14), dp(14))
+                setOnClickListener { showDefaultScopeSheet() }
+                val col = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                col.addView(TextView(activity).apply {
+                    text = "默认分析范围"
+                    textSize = 15f
+                    typeface = tfRegular
+                    setTextColor(pal.onSurface)
+                })
+                col.addView(TextView(activity).apply {
+                    text = "进入 AI 总结时的默认范围，面板中切换后会自动记住"
+                    textSize = 12f
+                    typeface = tfRegular
+                    setTextColor(pal.onSurfaceVariant)
+                    setPadding(0, dp(2), 0, 0)
+                })
+                addView(col)
+                addView(TextView(activity).apply {
+                    text = AiConfig.getDefaultSummaryScope(activity).label
+                    textSize = 13.5f
+                    typeface = tfMedium
+                    setTextColor(pal.onSurface)
+                    background = rounded(pal.surfaceHigh, 8f)
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                })
+                addView(ImageView(activity).apply {
+                    setImageDrawable(SettingsIconDrawable(SettingsIconDrawable.Kind.CHEVRON_RIGHT, pal.chevron))
+                    layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { leftMargin = dp(4) }
+                })
+            },
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(60)
+                setPadding(dp(18), dp(14), dp(14), dp(14))
                 setOnClickListener { showMaxFloorsSheet() }
                 val col = LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -2587,6 +2625,41 @@ class HeyboxSettingsDialog private constructor(
         row.addView(col)
         row.addView(buildToggleSwitch(checked, onToggle))
         return row
+    }
+
+    private fun showDefaultScopeSheet() {
+        val options = SummaryScope.values().toList()
+        val current = AiConfig.getDefaultSummaryScope(activity)
+        showBottomSheet(title = "默认分析范围", maxHeightFraction = 0.6f) { d, host ->
+            val items = options.map { opt ->
+                val selected = opt == current
+                LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(52)
+                    setPadding(dp(18), dp(12), dp(18), dp(12))
+                    setOnClickListener {
+                        AiConfig.setDefaultSummaryScope(activity, opt)
+                        d.dismiss()
+                        refreshCurrentRoute()
+                    }
+                    addView(TextView(activity).apply {
+                        text = opt.label
+                        textSize = 15f
+                        typeface = if (selected) tfMedium else tfRegular
+                        setTextColor(if (selected) pal.primary else pal.onSurface)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    if (selected) {
+                        addView(ImageView(activity).apply {
+                            setImageDrawable(SettingsIconDrawable(SettingsIconDrawable.Kind.CHECK, pal.primary))
+                            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
+                        })
+                    }
+                }
+            }
+            host.addView(buildSegmentedGroup(items, horizontalMarginDp = 0))
+        }
     }
 
     private fun showMaxFloorsSheet() {

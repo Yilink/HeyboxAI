@@ -1,5 +1,6 @@
 package io.github.yilink1.heyboxai.config
 
+import io.github.yilink1.heyboxai.hook.SummaryScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -183,5 +184,26 @@ class AiConfigStoreTest {
 
         store.resetQuickPrompts()
         assertEquals(AiConfigStore.DEFAULT_QUICK_PROMPTS.size, store.getQuickPrompts().size)
+    }
+
+    @Test
+    fun defaultSummaryScopeDefaultsToTop50AndPersistsSelection() {
+        val kv = InMemoryKeyValueStore()
+        val store = AiConfigStore(kv)
+
+        assertEquals(SummaryScope.TOP_50, store.getDefaultSummaryScope())
+        assertEquals(SummaryScope.TOP_50, store.load().defaultScope)
+
+        store.setDefaultSummaryScope(SummaryScope.TOP_20)
+        assertEquals(SummaryScope.TOP_20, store.getDefaultSummaryScope())
+        assertEquals(SummaryScope.TOP_20, store.load().defaultScope)
+
+        store.setDefaultSummaryScope(SummaryScope.ALL_LOADED)
+        assertEquals(SummaryScope.ALL_LOADED, store.getDefaultSummaryScope())
+        assertEquals(SummaryScope.ALL_LOADED, store.load().defaultScope)
+
+        // 损坏或未知枚举值安全回退至默认前 50 楼
+        kv.edit { putString(AiConfigStore.KEY_DEFAULT_SCOPE, "UNKNOWN_SCOPE") }
+        assertEquals(SummaryScope.TOP_50, store.getDefaultSummaryScope())
     }
 }

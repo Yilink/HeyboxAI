@@ -378,6 +378,7 @@ class AiSummaryBottomSheet(
             currentLinkId = linkId,
             onCurrentHistoryCleared = {
                 controller.invalidateTask()
+                controller.resetScopeToDefault()
                 controller.showWelcomeState()
             },
             onDismiss = {

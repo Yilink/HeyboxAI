@@ -224,7 +224,7 @@ internal class ChatSessionController private constructor(
         private set
     var currentData: ExtractedData = initialData
         private set
-    var currentScope: SummaryScope = initialData.extractedScope
+    var currentScope: SummaryScope = config.defaultScope
         private set
     var generating: Boolean = false
         private set
@@ -324,7 +324,13 @@ internal class ChatSessionController private constructor(
     }
 
     fun refreshConfig(): AiConfig.ConfigData {
+        val prevDefaultScope = config.defaultScope
         config = AiConfig.load(appContext)
+        if (!generating && currentSession.messages.isEmpty() && config.defaultScope != prevDefaultScope) {
+            currentScope = config.defaultScope
+            currentSession.lastScope = currentScope
+            liveHost()?.onScopeRestored(currentScope)
+        }
         liveHost()?.onConfigRefreshed(config)
         if (currentSession.messages.isEmpty() && !generating) {
             showWelcomeState()
@@ -332,7 +338,16 @@ internal class ChatSessionController private constructor(
         return config
     }
 
+    fun resetScopeToDefault() {
+        config = AiConfig.load(appContext)
+        currentScope = config.defaultScope
+        currentSession.lastScope = currentScope
+        liveHost()?.onScopeRestored(currentScope)
+    }
+
     fun selectScope(newScope: SummaryScope) {
+        AiConfig.setDefaultSummaryScope(appContext, newScope)
+        config = config.copy(defaultScope = newScope)
         if (newScope == currentScope) return
         if (!generating && currentSession.messages.isEmpty()) {
             // 使正在读盘的旧历史恢复失效，避免回写覆盖用户刚选的范围
@@ -499,6 +514,7 @@ internal class ChatSessionController private constructor(
         val session = currentSession
         session.messages.clear()
         session.reasonings.clear()
+        session.lastScope = currentScope
         session.statusText = "就绪 · ${currentScope.label}"
         session.pendingErrorNotice = null
         session.pendingRestoreInput = null
@@ -513,6 +529,7 @@ internal class ChatSessionController private constructor(
         invalidateTask()
         sessionCache.remove(linkId)
         SummaryHistoryManager.deleteHistory(appContext, linkId)
+        resetScopeToDefault()
         showWelcomeState()
     }
 

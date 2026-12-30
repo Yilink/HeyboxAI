@@ -766,5 +766,5 @@ object HeyboxDataRepository {
 
     /** 诊断信息摘要（不含任何帖子敏感内容） */
     fun diagnosticsSummary(): String =
-        "posts=${postCache.size()}, commentBuckets=${commentsCache.size()}, lastLinkId=${lastActiveLinkId.ifBlank { "<empty>" }}"
+        "posts=${postCache.size()}, commentBuckets=${commentsCache.size()}, lastLinkId=${if (lastActiveLinkId.isNotBlank()) "yes(len=${lastActiveLinkId.length})" else "<empty>"}"
 }

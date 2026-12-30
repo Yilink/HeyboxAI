@@ -143,6 +143,12 @@ internal class ChatSessionController private constructor(
             return created
         }
 
+        fun rebindActivityIfActive(linkId: String, activity: Activity) {
+            if (linkId.isBlank()) return
+            val ctrl = activeControllers[linkId] ?: return
+            ctrl.bindActivity(activity)
+        }
+
         fun isGeneratingFor(linkId: String, activity: Activity? = null): Boolean {
             if (linkId.isNotBlank() && activeControllers[linkId]?.generating == true) {
                 return true
@@ -293,7 +299,10 @@ internal class ChatSessionController private constructor(
      * - 若当前空闲，则立即注销控制器并取消协程作用域。
      */
     fun detachHost(callbacks: HostCallbacks) {
-        if (host !== callbacks) return
+        if (host !== callbacks) {
+            if (host == null) releaseIfIdle()
+            return
+        }
         activeTypewriter?.stop()
         activeTypewriter = null
         activeHandle?.dispose()

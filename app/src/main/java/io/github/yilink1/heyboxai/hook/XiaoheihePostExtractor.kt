@@ -67,7 +67,7 @@ object XiaoheihePostExtractor {
                 if (bodyText.isBlank() || title.isBlank() || pageUrl.isBlank()) {
                     val webView = WebViewContentExtractor.findWebView(activity.window?.decorView)
                     if (pageUrl.isBlank()) pageUrl = PostPromptFormatter.sanitizePageUrl(webView?.url.orEmpty())
-                    if (title.isBlank()) title = webView?.title.orEmpty()
+                    if (title.isBlank()) title = PostPromptFormatter.sanitizeWebTitle(webView?.title.orEmpty())
                 }
 
                 val rawFloors = netComments.map { c ->
@@ -153,7 +153,7 @@ object XiaoheihePostExtractor {
 
         if (extractedBodyText.isBlank() || extractedTitle.isBlank() || fallbackPageUrl.isBlank()) {
             val webView = WebViewContentExtractor.findWebView(activity.window?.decorView)
-            if (extractedTitle.isBlank()) extractedTitle = webView?.title.orEmpty()
+            if (extractedTitle.isBlank()) extractedTitle = PostPromptFormatter.sanitizeWebTitle(webView?.title.orEmpty())
             if (fallbackPageUrl.isBlank()) fallbackPageUrl = PostPromptFormatter.sanitizePageUrl(webView?.url.orEmpty())
         }
 

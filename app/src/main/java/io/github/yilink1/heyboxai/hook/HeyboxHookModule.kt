@@ -119,7 +119,7 @@ class HeyboxHookModule : XposedModule() {
     }
 
     private class AiButtonBinding(
-        val btn: TextView,
+        val btnRef: WeakReference<TextView>,
         val linkId: String,
         val isDark: Boolean,
         val density: Float,
@@ -519,7 +519,8 @@ class HeyboxHookModule : XposedModule() {
     private fun bindAiButtonRunningState(activity: Activity, aiBtn: TextView, isDark: Boolean, density: Float) {
         detachAiButtonBinding(activity)
         val linkId = runCatching { XiaoheiheFingerprintHelper.extractLinkId(activity, null, null) }.getOrDefault("")
-        val binding = AiButtonBinding(aiBtn, linkId, isDark, density)
+        ChatSessionController.rebindActivityIfActive(linkId, activity)
+        val binding = AiButtonBinding(WeakReference(aiBtn), linkId, isDark, density)
         activityButtons[activity] = binding
         val isRunning = ChatSessionController.isGeneratingFor(linkId, activity)
         applyAiButtonVisualState(binding, isRunning)
@@ -529,7 +530,7 @@ class HeyboxHookModule : XposedModule() {
         val old = activityButtons.remove(activity) ?: return
         old.pulseAnim?.cancel()
         old.pulseAnim = null
-        old.btn.alpha = 1f
+        old.btnRef.get()?.alpha = 1f
     }
 
     private fun updateAiButtonsRunningState(sessionKey: String, ownerActivity: Activity?, isGenerating: Boolean) {
@@ -545,6 +546,7 @@ class HeyboxHookModule : XposedModule() {
     }
 
     private fun applyAiButtonVisualState(binding: AiButtonBinding, running: Boolean) {
+        val btn = binding.btnRef.get() ?: return
         if (binding.running == running && (!running || binding.pulseAnim != null)) return
         binding.running = running
         val radiusPx = 14f * binding.density
@@ -559,27 +561,27 @@ class HeyboxHookModule : XposedModule() {
                 setColor(Color.parseColor(if (binding.isDark) "#25272B" else "#F2F3F5"))
             }
         }
-        binding.btn.background = bg
-        binding.btn.setTextColor(
+        btn.background = bg
+        btn.setTextColor(
             if (running) {
                 if (binding.isDark) 0xFF89B9F8.toInt() else 0xFF2B64B3.toInt()
             } else {
                 Color.parseColor(if (binding.isDark) "#ECECEE" else "#1F1F1F")
             }
         )
-        binding.btn.contentDescription = if (running) "AI 正在后台生成，点击查看进度" else "打开 AI 帖子总结"
+        btn.contentDescription = if (running) "AI 正在后台生成，点击查看进度" else "打开 AI 帖子总结"
 
         binding.pulseAnim?.cancel()
         binding.pulseAnim = null
         if (running) {
-            binding.pulseAnim = ObjectAnimator.ofFloat(binding.btn, View.ALPHA, 1f, 0.52f).apply {
+            binding.pulseAnim = ObjectAnimator.ofFloat(btn, View.ALPHA, 1f, 0.52f).apply {
                 duration = 750L
                 repeatMode = ValueAnimator.REVERSE
                 repeatCount = ValueAnimator.INFINITE
                 start()
             }
         } else {
-            binding.btn.alpha = 1f
+            btn.alpha = 1f
         }
     }
 

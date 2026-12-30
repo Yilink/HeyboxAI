@@ -123,6 +123,31 @@ object PostPromptFormatter {
 
     const val MAX_COMMENT_CHARS = 600
     const val MAX_MAIN_BODY_CHARS = 18_000
+    private val URL_SCHEME_PREFIX_REGEX = Regex("""^[a-zA-Z][a-zA-Z0-9+.-]*://""")
+    private val SENSITIVE_TITLE_PARAM_REGEX = Regex(
+        """(?:^|[?&])(?:heybox_id|imei|device_info|hkey|nonce|oaid|android_id|_rnd|x_os_type|x_client_type|x_app)=""",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * 脱敏 WebView 标题：Chromium 加载无 `<title>` 的本地模板（如 web_link.html?...）时，
+     * 会将文件名与含账号/设备参数的完整 query 拼入 webView.title，必须拦截避免外泄。
+     */
+    fun sanitizeWebTitle(rawTitle: String): String {
+        val trimmed = rawTitle.trim()
+        if (trimmed.isBlank()) return ""
+        val lower = trimmed.lowercase(java.util.Locale.ROOT)
+        if (lower.startsWith("web_link.html") || lower.contains("/web_link.html")) return ""
+        if (URL_SCHEME_PREFIX_REGEX.containsMatchIn(trimmed) ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("about:") ||
+            lower.startsWith("data:")
+        ) {
+            return ""
+        }
+        if (SENSITIVE_TITLE_PARAM_REGEX.containsMatchIn(trimmed)) return ""
+        return trimmed
+    }
 
     fun clip(text: String, maxChars: Int = MAX_COMMENT_CHARS): String {
         if (text.length <= maxChars) return text

@@ -259,5 +259,20 @@ class HtmlJsonAndRepositoryTest {
             "https://store.steampowered.com/app/1245620/ELDEN_RING/",
             PostPromptFormatter.sanitizePageUrl("https://user:pass@store.steampowered.com/app/1245620/ELDEN_RING/?heybox_id=99&utm_source=x#top")
         )
+
+        // WebView 本地模板标题（无 <title> 时 Chromium 回退为含敏感参数的文件名）必须被拦截
+        assertEquals(
+            "",
+            PostPromptFormatter.sanitizeWebTitle("web_link.html?_rnd=14%3A70DE87AF&hkey=F764D70F&heybox_id=77758193&device_info=24117RK2CC&imei=bcd5acc2aabfd524")
+        )
+        assertEquals("", PostPromptFormatter.sanitizeWebTitle("file:///data/user/0/com.max.xiaoheihe/files/a.html"))
+        assertEquals("", PostPromptFormatter.sanitizeWebTitle("https://example.com/article?a=1"))
+        assertEquals("黑神话：悟空 全成就攻略", PostPromptFormatter.sanitizeWebTitle("黑神话：悟空 全成就攻略"))
+
+        // 诊断摘要不应暴露具体 linkId
+        HeyboxDataRepository.lastActiveLinkId = "196887335"
+        val diag = HeyboxDataRepository.diagnosticsSummary()
+        assertFalse(diag.contains("196887335"))
+        assertTrue(diag.contains("lastLinkId=yes(len=9)"))
     }
 }

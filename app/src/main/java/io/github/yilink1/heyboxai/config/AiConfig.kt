@@ -47,7 +47,7 @@ class AiConfigStore(private val store: KeyValueStore) {
         const val DEFAULT_MAX_HISTORY_COUNT = 50
         const val MIN_HISTORY_COUNT = 10
         const val MAX_HISTORY_COUNT = 200
-        const val MODULE_VERSION = "0.2.0"
+        const val MODULE_VERSION = "1.0.0"
         const val REPO_URL = "https://github.com/Yilink/HeyboxAI"
 
         const val DEFAULT_SYSTEM_PROMPT = """你是一个有帮助的 AI 助手，正在帮助用户理解和讨论一个小黑盒社区帖子。

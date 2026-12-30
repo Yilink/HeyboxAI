@@ -97,7 +97,7 @@ object WebViewContentExtractor {
             val decorView = activity.window?.decorView ?: return@withContext null
             val webView = findWebView(decorView) ?: return@withContext null
 
-            val curUrl = webView.url.orEmpty()
+            val curUrl = PostPromptFormatter.sanitizePageUrl(webView.url.orEmpty())
             val curTitle = webView.title.orEmpty()
 
             val extractedText = withTimeoutOrNull(2500L) {
@@ -110,7 +110,7 @@ object WebViewContentExtractor {
                 }
             }.orEmpty()
 
-            Log.i(TAG, "WebView 正文提取完成: url=${curUrl.substringBefore('?')}, title=$curTitle, textLen=${extractedText.length}")
+            Log.i(TAG, "WebView 正文提取完成: title=$curTitle, hasPublicUrl=${curUrl.isNotBlank()}, textLen=${extractedText.length}")
             WebViewContent(url = curUrl, title = curTitle, text = extractedText)
         } catch (e: CancellationException) {
             throw e

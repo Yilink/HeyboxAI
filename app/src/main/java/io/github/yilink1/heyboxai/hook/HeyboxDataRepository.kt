@@ -480,14 +480,16 @@ object HeyboxDataRepository {
                 .takeIf { it > 0 }
             ?: result.intVal("comments_num", "reply_num", "comment_num", "comment_cnt", "comment_count")
 
-        val pageUrl = linkObj.str("web_url")
-            .ifBlank { linkObj.str("page_url") }
-            .ifBlank { linkObj.str("source_url") }
-            .ifBlank { linkObj.str("url") }
-            .ifBlank { linkObj.str("link_url") }
-            .ifBlank { result.str("web_url") }
-            .ifBlank { result.str("page_url") }
-            .ifBlank { result.str("url") }
+        val pageUrl = PostPromptFormatter.sanitizePageUrl(
+            linkObj.str("web_url")
+                .ifBlank { linkObj.str("page_url") }
+                .ifBlank { linkObj.str("source_url") }
+                .ifBlank { linkObj.str("url") }
+                .ifBlank { linkObj.str("link_url") }
+                .ifBlank { result.str("web_url") }
+                .ifBlank { result.str("page_url") }
+                .ifBlank { result.str("url") }
+        )
 
         if (linkId.isNotBlank() && (title.isNotBlank() || content.isNotBlank() || pageUrl.isNotBlank() || postImages.isNotEmpty() || totalComments > 0)) {
             val cachedPost = synchronized(postCache) {

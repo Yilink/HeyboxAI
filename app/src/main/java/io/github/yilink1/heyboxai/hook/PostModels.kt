@@ -152,10 +152,39 @@ object PostPromptFormatter {
         return sb.toString()
     }
 
+    /**
+     * 脱敏并校验网页来源 URL，严防 WebView 本地模板链接或查询参数将账号/设备/签名信息泄露给第三方 AI：
+     * - 仅允许公开的 http/https 链接（直接丢弃 file://、content://、hblink://、javascript: 等）；
+     * - 丢弃小黑盒内部模板/接口域名（*.xiaoheihe.cn、*.max-c.com 及 web_link.html）；
+     * - 强制剥离 userinfo、全部 query 参数（?...）与 fragment（#...），仅保留「协议://主机[:端口]/路径」。
+     */
+    fun sanitizePageUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return ""
+        val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return ""
+        val scheme = uri.scheme?.lowercase(java.util.Locale.ROOT) ?: return ""
+        if (scheme != "http" && scheme != "https") return ""
+        val host = uri.host?.lowercase(java.util.Locale.ROOT)?.trim().orEmpty()
+        if (host.isBlank() || host == "localhost" || host == "127.0.0.1" || host == "::1") return ""
+        if (host == "xiaoheihe.cn" || host.endsWith(".xiaoheihe.cn") ||
+            host == "max-c.com" || host.endsWith(".max-c.com")
+        ) {
+            return ""
+        }
+        val path = uri.rawPath.orEmpty()
+        if (path.lowercase(java.util.Locale.ROOT).endsWith("/web_link.html")) return ""
+        val portPart = if (uri.port > 0 && !((scheme == "http" && uri.port == 80) || (scheme == "https" && uri.port == 443))) {
+            ":${uri.port}"
+        } else {
+            ""
+        }
+        return "$scheme://$host$portPart$path"
+    }
+
     fun formatPostMainBody(title: String, body: String, pageUrl: String = ""): String {
         val sb = StringBuilder()
         val cleanTitle = title.trim()
-        val cleanUrl = pageUrl.trim()
+        val cleanUrl = sanitizePageUrl(pageUrl)
         val cleanBody = body.trim()
 
         if (cleanTitle.isNotBlank()) {

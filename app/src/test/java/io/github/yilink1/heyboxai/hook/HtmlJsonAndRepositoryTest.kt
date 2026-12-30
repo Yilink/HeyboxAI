@@ -232,4 +232,32 @@ class HtmlJsonAndRepositoryTest {
         }
         assertEquals(42, HostPostReflector.extractTotalCommentCount(fakeModel))
     }
+
+    @Test
+    fun pageUrlSanitizerDropsLocalTemplatesAndStripsQuerySecrets() {
+        val leakedLocal = "file:///data/user/0/com.max.xiaoheihe/files/web_link/web_link.html" +
+            "?_rnd=14%3A13B826D6&os_version=15&hkey=8F680FBB&heybox_id=77758193&device_info=24117RK2CC&imei=bcd5acc2aabfd524"
+        assertEquals("", PostPromptFormatter.sanitizePageUrl(leakedLocal))
+
+        val formatted = PostPromptFormatter.formatPostMainBody(
+            title = "测试标题",
+            body = "测试正文内容超过十二个字符长度",
+            pageUrl = leakedLocal
+        )
+        assertFalse(formatted.contains("文章网页来源"))
+        assertFalse(formatted.contains("heybox_id"))
+        assertFalse(formatted.contains("imei"))
+        assertFalse(formatted.contains("file://"))
+
+        // 内部域名与本地地址均拒绝
+        assertEquals("", PostPromptFormatter.sanitizePageUrl("https://api.xiaoheihe.cn/v3/bbs/app/link?heybox_id=123"))
+        assertEquals("", PostPromptFormatter.sanitizePageUrl("https://img.max-c.com/web_link.html?imei=abc"))
+        assertEquals("", PostPromptFormatter.sanitizePageUrl("http://127.0.0.1:8080/test?a=1"))
+
+        // 公开外链剥离 userinfo、query 和 fragment，仅保留干净路径
+        assertEquals(
+            "https://store.steampowered.com/app/1245620/ELDEN_RING/",
+            PostPromptFormatter.sanitizePageUrl("https://user:pass@store.steampowered.com/app/1245620/ELDEN_RING/?heybox_id=99&utm_source=x#top")
+        )
+    }
 }

@@ -16,6 +16,7 @@ object AiPayloadBuilder {
     const val MAX_IMAGES_PER_MESSAGE = 4
     private const val MAX_URL_LENGTH = 2048
     private val UNSUPPORTED_EXTS = listOf(".svg", ".gif", ".ico", ".mp4", ".webm", ".mov")
+    private val SENSITIVE_QUERY_KEYS = Regex("""(?:^|&)(?:heybox_id|imei|device_info|hkey|nonce|oaid|android_id)=""", RegexOption.IGNORE_CASE)
 
     data class ChatMessageInput(
         val role: String,
@@ -33,6 +34,8 @@ object AiPayloadBuilder {
         if (uri.host.isNullOrBlank()) return false
         val pathLower = uri.path.orEmpty().lowercase(Locale.ROOT)
         if (UNSUPPORTED_EXTS.any { pathLower.endsWith(it) }) return false
+        val rawQuery = uri.rawQuery.orEmpty()
+        if (rawQuery.isNotEmpty() && SENSITIVE_QUERY_KEYS.containsMatchIn(rawQuery)) return false
         return true
     }
 

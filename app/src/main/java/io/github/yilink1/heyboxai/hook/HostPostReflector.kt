@@ -156,7 +156,7 @@ internal object HostPostReflector {
         return ReflectedPostBody(
             title = postTitle,
             bodyText = bodySb.toString().trim(),
-            pageUrl = pageUrl.trim(),
+            pageUrl = PostPromptFormatter.sanitizePageUrl(pageUrl),
             imageUrls = images.take(12)
         )
     }

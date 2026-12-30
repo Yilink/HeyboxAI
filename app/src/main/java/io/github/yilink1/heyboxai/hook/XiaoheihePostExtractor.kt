@@ -42,7 +42,7 @@ object XiaoheihePostExtractor {
             if (netPost != null || netComments.isNotEmpty()) {
                 var title = netPost?.title.orEmpty()
                 var bodyText = netPost?.content.orEmpty()
-                var pageUrl = netPost?.pageUrl.orEmpty()
+                var pageUrl = PostPromptFormatter.sanitizePageUrl(netPost?.pageUrl.orEmpty())
                 val postImages = LinkedHashSet<String>(netPost?.imageUrls.orEmpty())
 
                 // 同步定位宿主 ViewModel/PostModel，为后续深度分页做准备并补齐缺失正文
@@ -57,7 +57,7 @@ object XiaoheihePostExtractor {
                             val reflected = HostPostReflector.extractPostBody(hostModel)
                             if (title.isBlank()) title = reflected.title
                             if (bodyText.isBlank()) bodyText = reflected.bodyText
-                            if (pageUrl.isBlank()) pageUrl = reflected.pageUrl
+                            if (pageUrl.isBlank()) pageUrl = PostPromptFormatter.sanitizePageUrl(reflected.pageUrl)
                             postImages.addAll(reflected.imageUrls)
                         }
                     }
@@ -66,7 +66,7 @@ object XiaoheihePostExtractor {
                 // 仅当正文仍缺失时再读取当前页面 WebView 元信息（避免每次无谓遍历 View 树）
                 if (bodyText.isBlank() || title.isBlank() || pageUrl.isBlank()) {
                     val webView = WebViewContentExtractor.findWebView(activity.window?.decorView)
-                    if (pageUrl.isBlank()) pageUrl = webView?.url.orEmpty()
+                    if (pageUrl.isBlank()) pageUrl = PostPromptFormatter.sanitizePageUrl(webView?.url.orEmpty())
                     if (title.isBlank()) title = webView?.title.orEmpty()
                 }
 
@@ -139,7 +139,7 @@ object XiaoheihePostExtractor {
                     val reflected = HostPostReflector.extractPostBody(linkPostModel)
                     extractedTitle = reflected.title
                     extractedBodyText = reflected.bodyText
-                    fallbackPageUrl = reflected.pageUrl
+                    fallbackPageUrl = PostPromptFormatter.sanitizePageUrl(reflected.pageUrl)
                     postImages.addAll(reflected.imageUrls)
                     HostPostReflector.extractPostComments(linkPostModel, modelComments)
                     if (extractedLinkId.isBlank()) {
@@ -154,7 +154,7 @@ object XiaoheihePostExtractor {
         if (extractedBodyText.isBlank() || extractedTitle.isBlank() || fallbackPageUrl.isBlank()) {
             val webView = WebViewContentExtractor.findWebView(activity.window?.decorView)
             if (extractedTitle.isBlank()) extractedTitle = webView?.title.orEmpty()
-            if (fallbackPageUrl.isBlank()) fallbackPageUrl = webView?.url.orEmpty()
+            if (fallbackPageUrl.isBlank()) fallbackPageUrl = PostPromptFormatter.sanitizePageUrl(webView?.url.orEmpty())
         }
 
         if (extractedLinkId.isBlank()) {

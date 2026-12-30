@@ -1,5 +1,7 @@
 package io.github.yilink1.heyboxai.hook
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.Dialog
 import android.content.res.Configuration
@@ -21,6 +23,7 @@ import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 import io.github.yilink1.heyboxai.ui.AiSummaryBottomSheet
+import io.github.yilink1.heyboxai.ui.ChatSessionController
 import io.github.yilink1.heyboxai.ui.HeyboxSettingsDialog
 import java.lang.ref.WeakReference
 import java.lang.reflect.Method
@@ -115,10 +118,20 @@ class HeyboxHookModule : XposedModule() {
         }
     }
 
+    private class AiButtonBinding(
+        val btn: TextView,
+        val linkId: String,
+        val isDark: Boolean,
+        val density: Float,
+        var pulseAnim: ObjectAnimator? = null,
+        var running: Boolean = false
+    )
+
     private val installed = AtomicBoolean(false)
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val hiddenButtonActivities = Collections.synchronizedMap(WeakHashMap<Activity, Boolean>())
     private val activeMenuDialogs = Collections.synchronizedMap(WeakHashMap<Activity, WeakReference<Dialog>>())
+    private val activityButtons = Collections.synchronizedMap(WeakHashMap<Activity, AiButtonBinding>())
 
     override fun onPackageReady(param: XposedModuleInterface.PackageReadyParam) {
         super.onPackageReady(param)
@@ -141,6 +154,13 @@ class HeyboxHookModule : XposedModule() {
 
         // 1. 安装 ViewPager 测量异常防护盾
         protectViewPager(classLoader)
+
+        // 1.5 订阅 AI 后台生成状态变化，同步驱动顶栏 AI 按钮的运行呼吸提示
+        ChatSessionController.setGeneratingStateListener { sessionKey, ownerActivity, isGenerating ->
+            mainHandler.post {
+                updateAiButtonsRunningState(sessionKey, ownerActivity, isGenerating)
+            }
+        }
 
         // 2. 统一去重注册帖子 Activity 与通用设置页生命周期 Hook（避免对同一基类方法重复挂钩）
         val postActivityClasses = TARGET_ACTIVITIES.mapNotNull { name ->
@@ -235,6 +255,7 @@ class HeyboxHookModule : XposedModule() {
                                                 dismissButtonMenu(act)
                                                 HeyboxSettingsDialog.onActivityConfigChanged(act)
                                                 AiSummaryBottomSheet.onActivityConfigChanged(act)
+                                                detachAiButtonBinding(act)
                                                 val decorView = act.window?.decorView as? ViewGroup
                                                 decorView?.findViewWithTag<View>(BTN_TAG)?.let { btn ->
                                                     (btn.parent as? ViewGroup)?.removeView(btn)
@@ -265,7 +286,8 @@ class HeyboxHookModule : XposedModule() {
                                     }
                                     isTargetPostActivity(act, postActivityClasses) -> {
                                         try {
-                                            if (act.isChangingConfigurations) {
+                                            val isConfigRecreate = act.isChangingConfigurations
+                                            if (isConfigRecreate) {
                                                 val showingLinkId = AiSummaryBottomSheet.getShowingLinkIdFor(act)
                                                 if (showingLinkId != null) {
                                                     requestConfigRecreateRestore(act, showingLinkId)
@@ -274,6 +296,10 @@ class HeyboxHookModule : XposedModule() {
                                             dismissButtonMenu(act)
                                             HeyboxSettingsDialog.dismissForActivity(act)
                                             AiSummaryBottomSheet.dismissForActivity(act)
+                                            if (!isConfigRecreate) {
+                                                ChatSessionController.onPostActivityDestroyed(act)
+                                            }
+                                            detachAiButtonBinding(act)
                                             hiddenButtonActivities.remove(act)
                                         } catch (_: Throwable) {}
                                     }
@@ -407,7 +433,12 @@ class HeyboxHookModule : XposedModule() {
     private fun injectAiButton(activity: Activity) {
         if (activity.isFinishing || activity.isDestroyed) return
         val decorView = activity.window?.decorView as? ViewGroup ?: return
-        if (decorView.findViewWithTag<View>(BTN_TAG) != null) return
+        if (decorView.findViewWithTag<View>(BTN_TAG) != null) {
+            activityButtons[activity]?.let { binding ->
+                applyAiButtonVisualState(binding, ChatSessionController.isGeneratingFor(binding.linkId, activity))
+            }
+            return
+        }
 
         decorView.post {
             if (activity.isFinishing || activity.isDestroyed) return@post
@@ -456,6 +487,7 @@ class HeyboxHookModule : XposedModule() {
                     marginEnd = dp(2)
                 }
                 titleRightContainer.addView(aiBtn, 0, lp)
+                bindAiButtonRunningState(activity, aiBtn, isDark, density)
                 return@post
             }
 
@@ -463,6 +495,7 @@ class HeyboxHookModule : XposedModule() {
                 gravity = Gravity.TOP or Gravity.START
             }
             decorView.addView(aiBtn, lp)
+            bindAiButtonRunningState(activity, aiBtn, isDark, density)
 
             positionAiButtonNextToShare(activity, decorView, aiBtn, btnW, btnH)
 
@@ -483,6 +516,71 @@ class HeyboxHookModule : XposedModule() {
     /**
      * 定位帖子页自身（排除 SmartSwipeWrapper 侧滑作者主页抽屉）顶栏 TitleBar 的右侧按钮容器（button_right）。
      */
+    private fun bindAiButtonRunningState(activity: Activity, aiBtn: TextView, isDark: Boolean, density: Float) {
+        detachAiButtonBinding(activity)
+        val linkId = runCatching { XiaoheiheFingerprintHelper.extractLinkId(activity, null, null) }.getOrDefault("")
+        val binding = AiButtonBinding(aiBtn, linkId, isDark, density)
+        activityButtons[activity] = binding
+        val isRunning = ChatSessionController.isGeneratingFor(linkId, activity)
+        applyAiButtonVisualState(binding, isRunning)
+    }
+
+    private fun detachAiButtonBinding(activity: Activity) {
+        val old = activityButtons.remove(activity) ?: return
+        old.pulseAnim?.cancel()
+        old.pulseAnim = null
+        old.btn.alpha = 1f
+    }
+
+    private fun updateAiButtonsRunningState(sessionKey: String, ownerActivity: Activity?, isGenerating: Boolean) {
+        val snapshot = synchronized(activityButtons) { activityButtons.entries.toList() }
+        for ((act, binding) in snapshot) {
+            if (act.isFinishing || act.isDestroyed) continue
+            val matched = (ownerActivity != null && ownerActivity === act) ||
+                (binding.linkId.isNotBlank() && binding.linkId == sessionKey)
+            if (matched) {
+                applyAiButtonVisualState(binding, isGenerating)
+            }
+        }
+    }
+
+    private fun applyAiButtonVisualState(binding: AiButtonBinding, running: Boolean) {
+        if (binding.running == running && (!running || binding.pulseAnim != null)) return
+        binding.running = running
+        val radiusPx = 14f * binding.density
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            if (running) {
+                setColor(if (binding.isDark) 0xFFECECEE.toInt() else 0xFF1F1F1F.toInt())
+            } else {
+                setColor(Color.parseColor(if (binding.isDark) "#25272B" else "#F2F3F5"))
+            }
+        }
+        binding.btn.background = bg
+        binding.btn.setTextColor(
+            if (running) {
+                if (binding.isDark) 0xFF16171A.toInt() else 0xFFFFFFFF.toInt()
+            } else {
+                Color.parseColor(if (binding.isDark) "#ECECEE" else "#1F1F1F")
+            }
+        )
+        binding.btn.contentDescription = if (running) "AI 正在后台生成，点击查看进度" else "打开 AI 帖子总结"
+
+        binding.pulseAnim?.cancel()
+        binding.pulseAnim = null
+        if (running) {
+            binding.pulseAnim = ObjectAnimator.ofFloat(binding.btn, View.ALPHA, 1f, 0.52f).apply {
+                duration = 750L
+                repeatMode = ValueAnimator.REVERSE
+                repeatCount = ValueAnimator.INFINITE
+                start()
+            }
+        } else {
+            binding.btn.alpha = 1f
+        }
+    }
+
     private fun findPostTitleBarRightContainer(decorView: ViewGroup): LinearLayout? {
         val searchRoot = findPostPageContentRoot(decorView) ?: decorView
         val titleBar = findFirstVisibleTitleBar(searchRoot) ?: return null
@@ -681,6 +779,7 @@ class HeyboxHookModule : XposedModule() {
             setOnClickListener {
                 d.dismiss()
                 hiddenButtonActivities[activity] = true
+                detachAiButtonBinding(activity)
                 decorView.findViewWithTag<View>(BTN_TAG)?.let { btn ->
                     (btn.parent as? ViewGroup)?.removeView(btn)
                 }

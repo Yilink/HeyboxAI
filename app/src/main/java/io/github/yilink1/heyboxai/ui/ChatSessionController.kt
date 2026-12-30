@@ -1,6 +1,9 @@
 package io.github.yilink1.heyboxai.ui
 
 import android.app.Activity
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.util.LruCache
 import android.view.View
@@ -25,20 +28,23 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import java.io.IOException
+import java.lang.ref.WeakReference
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 聊天会话控制器与防竞态状态机：
- * - 统一管理会话内存缓存（含 lastScope 与推理过程）与异步磁盘历史恢复
- * - 严格按「先取消协程，再切断底层 HTTP」顺序停止任务，杜绝 Stop 误入异常分支
- * - 每轮生成持有独立 taskSeq 与 StreamingBubbleHandle，杜绝双击/清空引发的串台与历史复活
- * - 封装锁存式打字机（支持同步 stop、围栏/表格边界保护、不重复渲染尾帧）
+ * - 支持视图热插拔（attachHost / detachHost）：关闭 AI 面板退回当前帖子页时释放全部 View/Dialog 引用并继续后台生成，
+ *   再次点开面板无缝续接已生成内容与实时流式输出；离开帖子页（Activity 非配置重建销毁）时自动停止并安全结算数据
+ * - 统一管理会话内存缓存（含 lastScope、推理过程与后台离线报错提示）与异步磁盘历史恢复
+ * - 严格按「先取消抓取与协程，再切断底层 HTTP」顺序停止任务，杜绝 Stop 误入异常分支
+ * - 每轮生成持有独立 taskSeq 与动态可替换的 InFlightTask，杜绝双击/清空引发的串台与历史复活
  */
-internal class ChatSessionController(
-    private val activity: Activity,
+internal class ChatSessionController private constructor(
+    activity: Activity,
+    private val sessionKey: String,
     private val linkId: String,
-    initialData: ExtractedData,
-    private val host: HostCallbacks
+    initialData: ExtractedData
 ) {
     interface HostCallbacks {
         fun getUiPostView(): View
@@ -60,6 +66,22 @@ internal class ChatSessionController(
         fun onNeedApiKey()
     }
 
+    private class InFlightTask(
+        val taskId: Int,
+        val displayQuestion: String,
+        val pinnedScope: SummaryScope,
+        val baseMessages: List<AiClient.Message>,
+        val baseReasonings: List<String>,
+        val replySb: StringBuilder,
+        val reasoningSb: StringBuilder,
+        var showReasoning: Boolean,
+        var statusText: String,
+        var isErrorStatus: Boolean = false,
+        var charCount: Int = 0,
+        var bubbleHandle: ChatMessageViews.StreamingBubbleHandle? = null,
+        var typewriter: StreamTypewriter? = null
+    )
+
     companion object {
         private const val TAG = "HeyboxAI_Session"
         private const val CONTEXT_PREFIX = "以下是话题内容："
@@ -69,31 +91,136 @@ internal class ChatSessionController(
             val messages: MutableList<AiClient.Message>,
             val reasonings: MutableList<String>,
             var lastScope: SummaryScope,
-            var statusText: String
+            var statusText: String,
+            var pendingErrorNotice: String? = null,
+            var pendingRestoreInput: String? = null
         )
 
+        private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
         private val sessionCache = LruCache<String, SessionData>(20)
+        private val activeControllers = HashMap<String, ChatSessionController>()
+        private val activitySessionKeys = WeakHashMap<Activity, MutableSet<String>>()
+
+        @Volatile
+        private var generatingStateListener: ((sessionKey: String, ownerActivity: Activity?, generating: Boolean) -> Unit)? = null
+
+        private fun resolveSessionKey(activity: Activity, linkId: String): String =
+            if (linkId.isNotBlank()) linkId else "act_${System.identityHashCode(activity)}"
+
+        private fun runOnMain(block: () -> Unit) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                block()
+            } else {
+                mainHandler.post(block)
+            }
+        }
+
+        fun setGeneratingStateListener(
+            listener: ((sessionKey: String, ownerActivity: Activity?, generating: Boolean) -> Unit)?
+        ) {
+            generatingStateListener = listener
+        }
+
+        /**
+         * 获取或复用当前帖子的会话控制器（主线程调用）。
+         * 若该帖已有后台运行中的生成任务，则直接复用并重绑定新 Activity，实现关窗保活与重开无缝续接。
+         */
+        fun acquire(
+            activity: Activity,
+            linkId: String,
+            initialData: ExtractedData
+        ): ChatSessionController {
+            val key = resolveSessionKey(activity, linkId)
+            val existing = activeControllers[key]
+            if (existing != null) {
+                existing.bindActivity(activity)
+                existing.mergeIncomingData(initialData)
+                return existing
+            }
+            val created = ChatSessionController(activity, key, linkId, initialData)
+            activeControllers[key] = created
+            created.bindActivity(activity)
+            return created
+        }
+
+        fun isGeneratingFor(linkId: String, activity: Activity? = null): Boolean {
+            if (linkId.isNotBlank() && activeControllers[linkId]?.generating == true) {
+                return true
+            }
+            if (activity != null) {
+                val keys = activitySessionKeys[activity] ?: return false
+                for (k in keys) {
+                    if (activeControllers[k]?.generating == true) return true
+                }
+            }
+            return false
+        }
+
+        /**
+         * 帖子页真正退出销毁（非配置变更重建）时调用：
+         * 停止该 Activity 所属的后台生成并静默结算数据（保住已吐出的正文或回滚重生成前对话）。
+         */
+        fun onPostActivityDestroyed(activity: Activity) {
+            runOnMain {
+                val keys = activitySessionKeys.remove(activity)?.toList().orEmpty()
+                for (key in keys) {
+                    val ctrl = activeControllers[key] ?: continue
+                    val owner = ctrl.activityRef.get()
+                    if (owner == null || owner === activity) {
+                        ctrl.destroyAndRelease()
+                    }
+                }
+            }
+        }
 
         fun removeFromMemoryCache(linkId: String) {
-            if (linkId.isNotBlank()) sessionCache.remove(linkId)
+            if (linkId.isBlank()) return
+            sessionCache.remove(linkId)
+            runOnMain {
+                val ctrl = activeControllers[linkId]
+                if (ctrl != null) {
+                    ctrl.invalidateTask()
+                    if (ctrl.host == null) {
+                        ctrl.releaseFromRegistry()
+                    }
+                }
+            }
         }
 
         fun clearAllMemoryCache() {
             sessionCache.evictAll()
+            runOnMain {
+                for (ctrl in activeControllers.values.toList()) {
+                    ctrl.invalidateTask()
+                    if (ctrl.host == null) {
+                        ctrl.releaseFromRegistry()
+                    }
+                }
+            }
         }
     }
 
+    private val appContext: Context = activity.applicationContext
+    private var activityRef: WeakReference<Activity> = WeakReference(activity)
+    private var host: HostCallbacks? = null
+    private var released: Boolean = false
+
     private val errorHandler = CoroutineExceptionHandler { _, t ->
         Log.e(TAG, "coroutine failed", t)
-        generating = false
-        if (host.isUiAlive()) {
-            host.onStatusChanged("出错: ${t.message ?: t.javaClass.simpleName}", isError = true)
-            host.onGeneratingChanged(false)
+        val errText = "出错: ${t.message ?: t.javaClass.simpleName}"
+        inFlight = null
+        setGenerating(false)
+        val h = liveHost()
+        if (h != null) {
+            h.onStatusChanged(errText, isError = true)
+        } else {
+            currentSession.pendingErrorNotice = errText
+            releaseIfIdle()
         }
     }
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob() + errorHandler)
 
-    var config: AiConfig.ConfigData = AiConfig.load(activity)
+    var config: AiConfig.ConfigData = AiConfig.load(appContext)
         private set
     var currentData: ExtractedData = initialData
         private set
@@ -108,6 +235,7 @@ internal class ChatSessionController(
     private var activeHandle: ChatMessageViews.StreamingBubbleHandle? = null
     private var activeStopSettler: ((updateUi: Boolean) -> Unit)? = null
     private var activeEnrichCancel: AtomicBoolean? = null
+    private var inFlight: InFlightTask? = null
     private var taskSeq: Int = 0
     private var enrichedFilterSpam: Boolean? = null
     private var enrichedMaxFloors: Int = -1
@@ -127,9 +255,77 @@ internal class ChatSessionController(
             return session
         }
 
+    private fun liveHost(): HostCallbacks? {
+        val h = host ?: return null
+        return if (h.isUiAlive()) h else null
+    }
+
+    private fun bindActivity(activity: Activity) {
+        activityRef = WeakReference(activity)
+        val keys = activitySessionKeys.getOrPut(activity) { LinkedHashSet() }
+        keys.add(sessionKey)
+    }
+
+    private fun mergeIncomingData(incoming: ExtractedData) {
+        if (generating) return
+        val mergedTitle = currentData.title.ifBlank { incoming.title }
+        val mergedBody = if (currentData.hasCompleteBody) currentData.mainPostBody else incoming.mainPostBody
+        val mergedUrl = currentData.pageUrl.ifBlank { incoming.pageUrl }
+        val mergedTotal = maxOf(currentData.postTotalComments, incoming.postTotalComments)
+        val mergedImages = (currentData.postImageUrls + incoming.postImageUrls).distinct().take(12)
+        currentData = currentData.copy(
+            title = mergedTitle,
+            mainPostBody = mergedBody,
+            pageUrl = mergedUrl,
+            postTotalComments = mergedTotal,
+            postImageUrls = mergedImages,
+            linkPostModel = currentData.linkPostModel ?: incoming.linkPostModel
+        )
+    }
+
+    fun attachHost(callbacks: HostCallbacks) {
+        host = callbacks
+    }
+
+    /**
+     * 弹窗关闭时解绑 UI 宿主，立即释放全部 View/Dialog/打字机引用：
+     * - 若当前有进行中的生成任务，则保留后台协程与 HTTP 流继续执行；
+     * - 若当前空闲，则立即注销控制器并取消协程作用域。
+     */
+    fun detachHost(callbacks: HostCallbacks) {
+        if (host !== callbacks) return
+        activeTypewriter?.stop()
+        activeTypewriter = null
+        activeHandle?.dispose()
+        activeHandle = null
+        inFlight?.let { task ->
+            task.typewriter?.stop()
+            task.typewriter = null
+            task.bubbleHandle?.dispose()
+            task.bubbleHandle = null
+        }
+        host = null
+        releaseIfIdle()
+    }
+
+    private fun releaseIfIdle() {
+        if (host == null && !generating && inFlight == null) {
+            releaseFromRegistry()
+        }
+    }
+
+    private fun releaseFromRegistry() {
+        if (released) return
+        released = true
+        if (activeControllers[sessionKey] === this) {
+            activeControllers.remove(sessionKey)
+        }
+        scope.cancel()
+    }
+
     fun refreshConfig(): AiConfig.ConfigData {
-        config = AiConfig.load(activity)
-        host.onConfigRefreshed(config)
+        config = AiConfig.load(appContext)
+        liveHost()?.onConfigRefreshed(config)
         if (currentSession.messages.isEmpty() && !generating) {
             showWelcomeState()
         }
@@ -145,33 +341,63 @@ internal class ChatSessionController(
         currentScope = newScope
         currentSession.lastScope = newScope
         if (!generating) {
-            host.onStatusChanged("已切换为 ${newScope.label}，可点击下方指令重新分析")
+            liveHost()?.onStatusChanged("已切换为 ${newScope.label}，可点击下方指令重新分析")
         }
     }
 
     fun loadSessionIntoView() {
+        val h = liveHost() ?: return
+
+        // 1. 优先接管正在后台运行中的流式任务（无缝回填已生成正文/思考过程并恢复实时输出与停止按钮）
+        val running = inFlight
+        if (generating && running != null && running.taskId == taskSeq) {
+            attachRunningTaskToHost(h, running)
+            return
+        }
+
         val session = currentSession
+        val pendingErr = session.pendingErrorNotice
+        val pendingInput = session.pendingRestoreInput
+        session.pendingErrorNotice = null
+        session.pendingRestoreInput = null
+
         if (session.messages.isNotEmpty()) {
             currentScope = session.lastScope
-            host.onScopeRestored(currentScope)
-            host.onRebuildMessages(
+            h.onScopeRestored(currentScope)
+            h.onGeneratingChanged(false)
+            h.onRebuildMessages(
                 messages = visibleMessages(session.messages),
                 reasonings = visibleReasonings(session.messages, session.reasonings),
                 welcomeText = null,
                 showReasoning = config.showReasoning
             )
-            host.onStatusChanged(session.statusText.ifBlank { "就绪 · ${currentScope.label}" })
+            if (!pendingErr.isNullOrBlank()) {
+                h.onStatusChanged(pendingErr, isError = true)
+            } else {
+                h.onStatusChanged(session.statusText.ifBlank { "就绪 · ${currentScope.label}" })
+            }
+            if (!pendingInput.isNullOrBlank()) {
+                h.onRestoreUserInput(pendingInput)
+            }
             return
         }
 
         // 先展示欢迎占位，再异步读盘恢复历史，避免阻塞主线程；携带 loadSeq 防止与清空操作并发复活
+        h.onGeneratingChanged(false)
         showWelcomeState()
+        if (!pendingErr.isNullOrBlank()) {
+            h.onStatusChanged(pendingErr, isError = true)
+        }
+        if (!pendingInput.isNullOrBlank()) {
+            h.onRestoreUserInput(pendingInput)
+        }
         if (linkId.isBlank()) return
         val loadSeq = taskSeq
         scope.launch {
-            val cached = SummaryHistoryManager.loadHistorySuspend(activity, linkId, currentScope)
+            val cached = SummaryHistoryManager.loadHistorySuspend(appContext, linkId, currentScope)
+            val curHost = liveHost()
             val latestSession = currentSession
-            if (loadSeq != taskSeq || !host.isUiAlive() || generating || latestSession.messages.isNotEmpty()) {
+            if (loadSeq != taskSeq || curHost == null || generating || latestSession.messages.isNotEmpty()) {
                 return@launch
             }
             if (cached != null) {
@@ -190,17 +416,77 @@ internal class ChatSessionController(
                 latestSession.lastScope = cached.scope
                 val relativeTime = SummaryHistoryManager.formatRelativeTime(cached.timestamp)
                 latestSession.statusText = "已恢复历史 ($relativeTime)"
-                host.onScopeRestored(currentScope)
-                host.onRebuildMessages(
+                curHost.onScopeRestored(currentScope)
+                curHost.onRebuildMessages(
                     messages = visibleMessages(latestSession.messages),
                     reasonings = visibleReasonings(latestSession.messages, latestSession.reasonings),
                     welcomeText = null,
                     showReasoning = config.showReasoning
                 )
-                host.onStatusChanged(latestSession.statusText)
+                curHost.onStatusChanged(latestSession.statusText)
             }
         }
     }
+
+    private fun attachRunningTaskToHost(h: HostCallbacks, task: InFlightTask) {
+        currentScope = task.pinnedScope
+        h.onScopeRestored(currentScope)
+        h.onRebuildMessages(
+            messages = visibleMessages(task.baseMessages),
+            reasonings = visibleReasonings(task.baseMessages, task.baseReasonings),
+            welcomeText = null,
+            showReasoning = task.showReasoning
+        )
+        h.onAppendUserBubble(task.displayQuestion)
+
+        task.typewriter?.stop()
+        task.bubbleHandle?.dispose()
+
+        val handle = h.onCreateStreamingBubble()
+        task.bubbleHandle = handle
+        activeHandle = handle
+
+        if (task.reasoningSb.isNotEmpty()) {
+            handle.updateReasoning(task.reasoningSb.toString(), task.showReasoning)
+        }
+        val renderedSoFar = task.replySb.toString()
+        if (renderedSoFar.isNotEmpty()) {
+            handle.updateAnswer(renderedSoFar)
+        } else {
+            handle.showThinking("思考中")
+        }
+
+        val typewriter = createTypewriterForTask(h, task, initialDisplayedLen = renderedSoFar.length)
+        task.typewriter = typewriter
+        activeTypewriter = typewriter
+
+        h.onGeneratingChanged(true)
+        h.onStatusChanged(task.statusText, isError = task.isErrorStatus)
+        h.onFollowScrollBottom()
+    }
+
+    private fun createTypewriterForTask(
+        h: HostCallbacks,
+        task: InFlightTask,
+        initialDisplayedLen: Int
+    ): StreamTypewriter = StreamTypewriter(
+        hostView = h.getUiPostView(),
+        isAlive = { host === h && h.isUiAlive() && task.taskId == taskSeq },
+        source = task.replySb,
+        initialDisplayedLen = initialDisplayedLen,
+        onRender = { partial ->
+            task.bubbleHandle?.updateAnswer(partial)
+            val curHost = liveHost()
+            if (curHost != null) {
+                curHost.onFollowScrollBottom()
+                val est = (task.charCount * 0.65).toInt().coerceAtLeast(1)
+                val status = "正在生成 · 输出 ~$est Token"
+                task.statusText = status
+                task.isErrorStatus = false
+                curHost.onStatusChanged(status)
+            }
+        }
+    )
 
     fun showWelcomeState() {
         val titleText = currentData.title.ifBlank { "本帖讨论" }
@@ -214,14 +500,19 @@ internal class ChatSessionController(
         session.messages.clear()
         session.reasonings.clear()
         session.statusText = "就绪 · ${currentScope.label}"
-        host.onRebuildMessages(emptyList(), emptyList(), welcomeText = welcome, showReasoning = config.showReasoning)
-        host.onStatusChanged(session.statusText)
+        session.pendingErrorNotice = null
+        session.pendingRestoreInput = null
+        val h = liveHost()
+        if (h != null) {
+            h.onRebuildMessages(emptyList(), emptyList(), welcomeText = welcome, showReasoning = config.showReasoning)
+            h.onStatusChanged(session.statusText)
+        }
     }
 
     fun clearSession() {
         invalidateTask()
         sessionCache.remove(linkId)
-        SummaryHistoryManager.deleteHistory(activity, linkId)
+        SummaryHistoryManager.deleteHistory(appContext, linkId)
         showWelcomeState()
     }
 
@@ -230,9 +521,9 @@ internal class ChatSessionController(
      */
     fun regenerateLast() {
         if (generating) return
-        config = AiConfig.load(activity)
+        config = AiConfig.load(appContext)
         if (config.apiKey.isBlank() && isRemoteAuthRequired(config.baseUrl)) {
-            host.onNeedApiKey()
+            liveHost()?.onNeedApiKey()
             return
         }
         val session = currentSession
@@ -251,7 +542,7 @@ internal class ChatSessionController(
         session.messages.removeAt(lastIdx - 1)
         if (lastIdx - 1 < session.reasonings.size) session.reasonings.removeAt(lastIdx - 1)
 
-        host.onRebuildMessages(
+        liveHost()?.onRebuildMessages(
             messages = visibleMessages(session.messages),
             reasonings = visibleReasonings(session.messages, session.reasonings),
             welcomeText = null,
@@ -276,12 +567,15 @@ internal class ChatSessionController(
         activeEnrichCancel = null
         activeTypewriter?.stop()
         activeTypewriter = null
+        inFlight?.typewriter?.stop()
         // 关键顺序：先标记抓取取消并取消协程，再切断底层 HTTP，最后在主线程同步收尾气泡避免孤儿视图
         prevEnrichCancel?.set(true)
         prevJob?.cancel()
         prevClient?.cancelActiveCall()
         settler?.invoke(true)
+        inFlight = null
         setGenerating(false)
+        releaseIfIdle()
     }
 
     fun invalidateTask() {
@@ -295,6 +589,11 @@ internal class ChatSessionController(
         activeTypewriter = null
         activeHandle?.dispose()
         activeHandle = null
+        inFlight?.let {
+            it.typewriter?.stop()
+            it.bubbleHandle?.dispose()
+        }
+        inFlight = null
         prevEnrichCancel?.set(true)
         prevJob?.cancel()
         prevClient?.cancelActiveCall()
@@ -302,11 +601,10 @@ internal class ChatSessionController(
     }
 
     /**
-     * 弹窗关闭时的安全销毁：
-     * 先终止抓取与流式请求，再以不触碰 UI 的静默模式结算本轮数据
-     * （已吐字则写入内存缓存并落盘历史，未吐字则回滚重生成前的有效对话），杜绝关闭丢内容或丢历史。
+     * 帖子页真正退出销毁时的安全清理：
+     * 先终止抓取与流式请求，再以静默模式结算本轮数据（保住已吐出的正文或回滚重生成前对话），随后注销释放作用域。
      */
-    fun destroy() {
+    fun destroyAndRelease() {
         val prevJob = streamJob
         val prevClient = currentClient
         val prevEnrichCancel = activeEnrichCancel
@@ -315,6 +613,7 @@ internal class ChatSessionController(
         activeEnrichCancel = null
         activeTypewriter?.stop()
         activeTypewriter = null
+        inFlight?.typewriter?.stop()
         prevEnrichCancel?.set(true)
         prevJob?.cancel()
         prevClient?.cancelActiveCall()
@@ -322,13 +621,20 @@ internal class ChatSessionController(
         taskSeq++
         activeHandle?.dispose()
         activeHandle = null
-        generating = false
-        scope.cancel()
+        inFlight?.bubbleHandle?.dispose()
+        inFlight = null
+        host = null
+        setGenerating(false)
+        releaseFromRegistry()
     }
 
     private fun setGenerating(g: Boolean) {
+        val changed = generating != g
         generating = g
-        host.onGeneratingChanged(g)
+        liveHost()?.onGeneratingChanged(g)
+        if (changed) {
+            generatingStateListener?.invoke(sessionKey, activityRef.get(), g)
+        }
     }
 
     private fun isRemoteAuthRequired(url: String): Boolean =
@@ -344,10 +650,12 @@ internal class ChatSessionController(
     ) {
         if (question.isBlank()) return
         if (generating) return
-        config = AiConfig.load(activity)
+        config = AiConfig.load(appContext)
         if (config.apiKey.isBlank() && isRemoteAuthRequired(config.baseUrl)) {
-            if (userTyped) host.onRestoreUserInput(question)
-            host.onNeedApiKey()
+            liveHost()?.let { h ->
+                if (userTyped) h.onRestoreUserInput(question)
+                h.onNeedApiKey()
+            }
             return
         }
 
@@ -365,6 +673,7 @@ internal class ChatSessionController(
         activeTypewriter = null
         activeHandle?.dispose()
         activeHandle = null
+        inFlight = null
         prevEnrichCancel?.set(true)
         prevJob?.cancel()
         prevClient?.cancelActiveCall()
@@ -372,6 +681,8 @@ internal class ChatSessionController(
         val id = ++taskSeq
         val pinnedScope = currentScope
         val session = currentSession
+        session.pendingErrorNotice = null
+        session.pendingRestoreInput = null
         val baseMessages = session.messages.toList()
         val baseReasonings = session.reasonings.toList()
         val revertMessages = rollbackMessages ?: baseMessages
@@ -386,9 +697,25 @@ internal class ChatSessionController(
         val reasoningSb = StringBuilder()
         val newConversation = baseMessages.toMutableList()
         val newReasonings = baseReasonings.toMutableList()
-        var bubbleHandle: ChatMessageViews.StreamingBubbleHandle? = null
-        var typewriter: StreamTypewriter? = null
+        val task = InFlightTask(
+            taskId = id,
+            displayQuestion = display,
+            pinnedScope = pinnedScope,
+            baseMessages = baseMessages,
+            baseReasonings = baseReasonings,
+            replySb = replySb,
+            reasoningSb = reasoningSb,
+            showReasoning = config.showReasoning,
+            statusText = "正在整理帖子讨论..."
+        )
+        inFlight = task
         var settled = false
+
+        fun updateLiveStatus(text: String, isError: Boolean = false) {
+            task.statusText = text
+            task.isErrorStatus = isError
+            liveHost()?.onStatusChanged(text, isError = isError)
+        }
 
         fun applySnapshot(snapshot: SessionCancelSettler.Snapshot) {
             session.messages.clear()
@@ -415,7 +742,7 @@ internal class ChatSessionController(
 
         fun persist() {
             SummaryHistoryManager.saveHistoryAsync(
-                context = activity,
+                context = appContext,
                 linkId = linkId,
                 data = currentData,
                 scope = pinnedScope,
@@ -426,24 +753,26 @@ internal class ChatSessionController(
         }
 
         fun revert(updateUi: Boolean) {
-            bubbleHandle?.dispose()
+            task.bubbleHandle?.dispose()
+            task.bubbleHandle = null
             session.messages.clear()
             session.messages.addAll(revertMessages)
             session.reasonings.clear()
             session.reasonings.addAll(revertReasonings)
             session.lastScope = revertScope
             session.statusText = revertStatus
-            if (updateUi && host.isUiAlive()) {
+            val h = if (updateUi) liveHost() else null
+            if (h != null) {
                 if (revertMessages.isEmpty()) {
                     showWelcomeState()
                 } else {
-                    host.onRebuildMessages(
+                    h.onRebuildMessages(
                         messages = visibleMessages(session.messages),
                         reasonings = visibleReasonings(session.messages, session.reasonings),
                         welcomeText = null,
                         showReasoning = config.showReasoning
                     )
-                    host.onStatusChanged(revertStatus)
+                    h.onStatusChanged(revertStatus)
                 }
             }
         }
@@ -451,9 +780,11 @@ internal class ChatSessionController(
         fun settleOnCancel(updateUi: Boolean) {
             if (settled) return
             settled = true
-            typewriter?.stop()
+            task.typewriter?.stop()
+            task.typewriter = null
             if (id != taskSeq) {
-                bubbleHandle?.dispose()
+                task.bubbleHandle?.dispose()
+                task.bubbleHandle = null
                 return
             }
             val outcome = SessionCancelSettler.settle(
@@ -469,39 +800,40 @@ internal class ChatSessionController(
                 partialReasoning = reasoningSb.toString()
             )
             applySnapshot(outcome.snapshot)
+            val h = if (updateUi) liveHost() else null
             if (outcome.committedPartial) {
-                if (updateUi && host.isUiAlive()) {
-                    bubbleHandle?.finalize(
+                if (h != null) {
+                    task.bubbleHandle?.finalize(
                         answerMarkdown = replySb.toString(),
                         reasoningText = reasoningSb.toString(),
-                        showReasoning = config.showReasoning,
+                        showReasoning = task.showReasoning,
                         onRegenerate = { regenerateLast() }
                     )
                 } else {
-                    bubbleHandle?.dispose()
+                    task.bubbleHandle?.dispose()
                 }
+                task.bubbleHandle = null
                 if (outcome.shouldPersist) {
                     persist()
                 }
-                if (updateUi && host.isUiAlive()) {
-                    host.onStatusChanged(session.statusText)
-                }
+                h?.onStatusChanged(session.statusText)
             } else {
-                bubbleHandle?.dispose()
-                if (updateUi && host.isUiAlive()) {
+                task.bubbleHandle?.dispose()
+                task.bubbleHandle = null
+                if (h != null) {
                     if (revertMessages.isEmpty()) {
                         showWelcomeState()
                     } else {
-                        host.onRebuildMessages(
+                        h.onRebuildMessages(
                             messages = visibleMessages(session.messages),
                             reasonings = visibleReasonings(session.messages, session.reasonings),
                             welcomeText = null,
                             showReasoning = config.showReasoning
                         )
-                        host.onStatusChanged(revertStatus)
+                        h.onStatusChanged(revertStatus)
                     }
-                    if (userTyped) host.onRestoreUserInput(question)
-                    host.onStatusChanged("已停止")
+                    if (userTyped) h.onRestoreUserInput(question)
+                    h.onStatusChanged("已停止")
                 }
             }
         }
@@ -512,46 +844,32 @@ internal class ChatSessionController(
 
         streamJob = scope.launch {
             if (id != taskSeq || settled) return@launch
-            if (!host.isUiAlive()) {
-                settleOnCancel(updateUi = false)
-                if (id == taskSeq) {
-                    activeStopSettler = null
-                    if (activeEnrichCancel === enrichCancel) activeEnrichCancel = null
-                    generating = false
+            // 仅在弹窗当前仍存活时挂载 UI 气泡与打字机；若已提前关窗则直接转入静默后台运行
+            liveHost()?.let { h ->
+                if (task.bubbleHandle == null) {
+                    h.onAppendUserBubble(display)
+                    val createdHandle = h.onCreateStreamingBubble()
+                    task.bubbleHandle = createdHandle
+                    activeHandle = createdHandle
+                    createdHandle.showThinking("思考中")
+                    val tw = createTypewriterForTask(h, task, initialDisplayedLen = 0)
+                    task.typewriter = tw
+                    activeTypewriter = tw
+                    h.onStatusChanged(task.statusText)
+                    h.onFollowScrollBottom()
                 }
-                return@launch
             }
-            host.onAppendUserBubble(display)
-            val createdHandle = host.onCreateStreamingBubble()
-            bubbleHandle = createdHandle
-            activeHandle = createdHandle
-            createdHandle.showThinking("思考中")
-            host.onStatusChanged("正在整理帖子讨论...")
-            host.onFollowScrollBottom()
 
             var client: AiClient? = null
             var latestUsage: StreamEvent.Usage? = null
             var finishReason = ""
             var charCount = 0
 
-            val createdTypewriter = StreamTypewriter(
-                hostView = host.getUiPostView(),
-                isAlive = { host.isUiAlive() && id == taskSeq },
-                source = replySb,
-                onRender = { partial ->
-                    createdHandle.updateAnswer(partial)
-                    host.onFollowScrollBottom()
-                    val est = (charCount * 0.65).toInt().coerceAtLeast(1)
-                    host.onStatusChanged("正在生成 · 输出 ~$est Token")
-                }
-            )
-            typewriter = createdTypewriter
-            activeTypewriter = createdTypewriter
-
             try {
-                ensureData(pinnedScope) { enrichCancel.get() || id != taskSeq }
+                ensureData(pinnedScope, onStatus = { updateLiveStatus(it) }) { enrichCancel.get() || id != taskSeq }
                 ensureActive()
                 if (id != taskSeq || enrichCancel.get()) return@launch
+                task.showReasoning = config.showReasoning
 
                 newConversation.add(AiClient.Message("user", question))
                 newReasonings.add("")
@@ -564,7 +882,7 @@ internal class ChatSessionController(
                 }
                 val apiMsgs = buildApiMessages(pinnedScope, newConversation, attachImages)
                 val imgBadge = if (attachImages.isNotEmpty()) " · 含 ${attachImages.size} 图" else ""
-                host.onStatusChanged("范围: ${pinnedScope.label}$imgBadge · 正在连接...")
+                updateLiveStatus("范围: ${pinnedScope.label}$imgBadge · 正在连接...")
 
                 val c = AiClient(config.baseUrl, config.apiKey, config.model)
                 client = c
@@ -580,11 +898,18 @@ internal class ChatSessionController(
                     if (!force && nowMs - lastReasoningRenderMs < 60L) return
                     lastReasoningRenderMs = nowMs
                     reasoningDirty = false
-                    createdHandle.updateReasoning(reasoningSb.toString(), config.showReasoning)
                     if (replySb.isEmpty()) {
-                        host.onStatusChanged("正在思考 · ${reasoningSb.length} 字")
+                        task.statusText = "正在思考 · ${reasoningSb.length} 字"
+                        task.isErrorStatus = false
                     }
-                    host.onFollowScrollBottom()
+                    val curHost = liveHost()
+                    if (curHost != null) {
+                        task.bubbleHandle?.updateReasoning(reasoningSb.toString(), task.showReasoning)
+                        if (replySb.isEmpty()) {
+                            curHost.onStatusChanged(task.statusText)
+                        }
+                        curHost.onFollowScrollBottom()
+                    }
                 }
 
                 c.chatStreamEvents(apiMsgs, requestUsage = true).collect { ev ->
@@ -600,7 +925,11 @@ internal class ChatSessionController(
                             flushReasoningIfDirty(force = true)
                             replySb.append(ev.text)
                             charCount += ev.text.length
-                            createdTypewriter.kick()
+                            task.charCount = charCount
+                            val est = (charCount * 0.65).toInt().coerceAtLeast(1)
+                            task.statusText = "正在生成 · 输出 ~$est Token"
+                            task.isErrorStatus = false
+                            task.typewriter?.kick()
                         }
                         is StreamEvent.Usage -> {
                             latestUsage = ev
@@ -610,14 +939,14 @@ internal class ChatSessionController(
                         }
                         is StreamEvent.Notice -> {
                             visionFallbackNote = ev.message
-                            host.onStatusChanged(ev.message)
+                            updateLiveStatus(ev.message)
                         }
                     }
                 }
                 flushReasoningIfDirty(force = true)
 
-                // 仅暂停定时器而不置 stopped=true，确保尾帧循环能够正常推进剩余字符
-                createdTypewriter.pauseTimer()
+                // 仅暂停定时器而不置 stopped=true，确保已挂载视图的尾帧循环能够正常推进剩余字符
+                task.typewriter?.pauseTimer()
                 if (replySb.isEmpty()) {
                     if (reasoningSb.isNotEmpty()) {
                         replySb.append("（模型在思考阶段达到输出上限，未输出正文；可展开上方「思考过程」查看）")
@@ -627,29 +956,34 @@ internal class ChatSessionController(
                 }
 
                 var tailFrames = 0
-                while (!createdTypewriter.isCaughtUp() && tailFrames < 3) {
+                while (tailFrames < 3) {
+                    val tw = task.typewriter
+                    if (tw == null || tw.isCaughtUp() || liveHost() == null) break
                     ensureActive()
                     if (id != taskSeq) return@launch
-                    createdTypewriter.advanceNow(minSteps = (4 - tailFrames).coerceAtLeast(1))
+                    tw.advanceNow(minSteps = (4 - tailFrames).coerceAtLeast(1))
                     tailFrames++
-                    if (!createdTypewriter.isCaughtUp()) delay(24L)
+                    if (!tw.isCaughtUp() && liveHost() != null) delay(24L)
                 }
-                createdTypewriter.stop()
+                task.typewriter?.stop()
+                task.typewriter = null
 
                 settled = true
                 activeStopSettler = null
                 val finalAnswer = replySb.toString()
                 val finalReasoning = reasoningSb.toString()
-                if (host.isUiAlive()) {
-                    createdHandle.finalize(
+                val curHost = liveHost()
+                if (curHost != null) {
+                    task.bubbleHandle?.finalize(
                         answerMarkdown = finalAnswer,
                         reasoningText = finalReasoning,
-                        showReasoning = config.showReasoning,
+                        showReasoning = task.showReasoning,
                         onRegenerate = { regenerateLast() }
                     )
                 } else {
-                    createdHandle.dispose()
+                    task.bubbleHandle?.dispose()
                 }
+                task.bubbleHandle = null
                 commit()
 
                 val isSummaryAction = question.contains("总结") || question.contains("观点") || question.contains("讨论要点")
@@ -678,61 +1012,71 @@ internal class ChatSessionController(
                 val truncSuffix = if (finishReason.equals("length", ignoreCase = true)) " (已达输出长度上限)" else ""
                 val fallbackSuffix = if (visionFallbackNote.isNotBlank()) " · 纯文本降级" else ""
                 session.statusText = "$baseDone · $scopeOrCoverage$usageSuffix$truncSuffix$fallbackSuffix"
-                if (host.isUiAlive()) {
-                    host.onStatusChanged(session.statusText)
-                }
+                session.pendingErrorNotice = null
+                curHost?.onStatusChanged(session.statusText)
                 persist()
             } catch (e: CancellationException) {
-                settleOnCancel(updateUi = host.isUiAlive())
+                settleOnCancel(updateUi = liveHost() != null)
                 throw e
             } catch (e: Exception) {
-                createdTypewriter.stop()
+                task.typewriter?.stop()
+                task.typewriter = null
                 if (settled || id != taskSeq) {
-                    createdHandle.dispose()
+                    task.bubbleHandle?.dispose()
+                    task.bubbleHandle = null
                     return@launch
                 }
                 settled = true
                 activeStopSettler = null
                 val msg = AiClient.friendlyError(e)
+                val curHost = liveHost()
                 if (replySb.isNotEmpty()) {
-                    if (host.isUiAlive()) {
-                        createdHandle.finalize(
+                    if (curHost != null) {
+                        task.bubbleHandle?.finalize(
                             answerMarkdown = replySb.toString(),
                             reasoningText = reasoningSb.toString(),
-                            showReasoning = config.showReasoning,
+                            showReasoning = task.showReasoning,
                             onRegenerate = { regenerateLast() }
                         )
                     } else {
-                        createdHandle.dispose()
+                        task.bubbleHandle?.dispose()
                     }
+                    task.bubbleHandle = null
                     commit()
                     session.statusText = "${pinnedScope.label} · 已中断"
                     persist()
-                    if (host.isUiAlive()) {
-                        host.onStatusChanged("连接中断: $msg (已保留已生成内容)", isError = true)
+                    val errText = "连接中断: $msg (已保留已生成内容)"
+                    if (curHost != null) {
+                        curHost.onStatusChanged(errText, isError = true)
+                    } else {
+                        session.pendingErrorNotice = errText
                     }
                 } else {
-                    revert(updateUi = host.isUiAlive())
-                    if (host.isUiAlive()) {
-                        if (userTyped) host.onRestoreUserInput(question)
-                        host.onStatusChanged("请求失败: $msg", isError = true)
+                    revert(updateUi = curHost != null)
+                    val errText = "请求失败: $msg"
+                    if (curHost != null) {
+                        if (userTyped) curHost.onRestoreUserInput(question)
+                        curHost.onStatusChanged(errText, isError = true)
+                    } else {
+                        session.pendingErrorNotice = errText
+                        if (userTyped) session.pendingRestoreInput = question
                     }
                 }
             } finally {
-                createdTypewriter.stop()
+                task.typewriter?.stop()
                 if (client != null && currentClient === client) {
                     currentClient = null
                 }
-                if (activeTypewriter === createdTypewriter) activeTypewriter = null
-                if (activeHandle === createdHandle) activeHandle = null
+                if (inFlight === task) {
+                    inFlight = null
+                }
+                if (activeTypewriter === task.typewriter) activeTypewriter = null
+                if (activeHandle === task.bubbleHandle) activeHandle = null
                 if (activeEnrichCancel === enrichCancel) activeEnrichCancel = null
                 if (id == taskSeq) {
                     activeStopSettler = null
-                    if (host.isUiAlive()) {
-                        setGenerating(false)
-                    } else {
-                        generating = false
-                    }
+                    setGenerating(false)
+                    releaseIfIdle()
                 }
             }
         }
@@ -740,14 +1084,16 @@ internal class ChatSessionController(
 
     private suspend fun ensureData(
         targetScope: SummaryScope,
+        onStatus: (String) -> Unit,
         isCancelled: () -> Boolean
     ) {
         // 每次发送前均重新读取最新配置（含 MAIN_ONLY）
-        config = AiConfig.load(activity)
+        config = AiConfig.load(appContext)
+        val act = activityRef.get()?.takeIf { !it.isFinishing && !it.isDestroyed }
 
-        if (!currentData.hasCompleteBody) {
+        if (!currentData.hasCompleteBody && act != null) {
             try {
-                val webContent = XiaoheihePostExtractor.extractWebViewContent(activity)
+                val webContent = XiaoheihePostExtractor.extractWebViewContent(act)
                 if (webContent != null && webContent.text.isNotBlank()) {
                     val updatedTitle = currentData.title.ifBlank { webContent.title }
                     val updatedUrl = currentData.pageUrl.ifBlank { webContent.url }
@@ -788,6 +1134,8 @@ internal class ChatSessionController(
             scopeCovers(existing = currentData.extractedScope, requested = targetScope)
         if (alreadyEnriched) return
 
+        val liveAct = activityRef.get()?.takeIf { !it.isFinishing && !it.isDestroyed } ?: return
+
         if (currentData.baseComments.isEmpty() ||
             currentData.formattedFloors.isEmpty() ||
             enrichedFilterSpam != config.filterSpam ||
@@ -795,7 +1143,7 @@ internal class ChatSessionController(
             currentData.linkPostModel == null
         ) {
             try {
-                val fresh = XiaoheihePostExtractor.extractBasePost(activity, config.filterSpam)
+                val fresh = XiaoheihePostExtractor.extractBasePost(liveAct, config.filterSpam)
                 if (fresh.baseComments.isNotEmpty() || fresh.formattedFloors.isNotEmpty() || fresh.linkPostModel != null) {
                     currentData = fresh.copy(
                         title = currentData.title.ifBlank { fresh.title },
@@ -807,11 +1155,11 @@ internal class ChatSessionController(
             } catch (_: Throwable) {}
         }
 
-        host.onStatusChanged("正在整理帖子讨论...")
+        onStatus("正在整理帖子讨论...")
         try {
             val enriched = runInterruptible(Dispatchers.IO) {
                 XiaoheihePostExtractor.enrichPostData(
-                    activity = activity,
+                    activity = liveAct,
                     baseData = currentData,
                     scope = targetScope,
                     targetMaxFloors = config.maxFloors,
@@ -828,7 +1176,7 @@ internal class ChatSessionController(
         } catch (e: Throwable) {
             if (isCancelled()) throw CancellationException("Enrichment cancelled")
             Log.e(TAG, "enrichPostData failed", e)
-            host.onStatusChanged("使用当前已有讨论分析")
+            onStatus("使用当前已有讨论分析")
         }
     }
 
@@ -901,12 +1249,13 @@ internal class StreamTypewriter(
     private val hostView: View,
     private val isAlive: () -> Boolean,
     private val source: StringBuilder,
-    private val onRender: (String) -> Unit
+    private val onRender: (String) -> Unit,
+    initialDisplayedLen: Int = 0
 ) {
-    private var displayedLen = 0
+    private var displayedLen = initialDisplayedLen.coerceIn(0, source.length)
     private var running = false
     private var stopped = false
-    private var hasTable = false
+    private var hasTable = displayedLen > 8 && (source.startsWith("|") || source.indexOf("\n|") >= 0)
 
     private val tickRunnable = object : Runnable {
         override fun run() {

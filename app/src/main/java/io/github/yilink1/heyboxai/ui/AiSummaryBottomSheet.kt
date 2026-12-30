@@ -82,7 +82,7 @@ class AiSummaryBottomSheet(
             val sheet = activeSheetRef.get() ?: return
             if (!sheet.isSheetUiAlive()) return
             val nightChanged = sheet.pal.dark != isNightMode(owner)
-            if (nightChanged && !sheet.controller.generating) {
+            if (nightChanged && !sheet.isGenerating()) {
                 dismissCurrent()
                 return
             }
@@ -108,6 +108,7 @@ class AiSummaryBottomSheet(
         }
     }
 
+    private val initialData: ExtractedData = data
     private val pal = SheetPalette(isNightMode(activity))
     private val ui = SheetUiKit(activity, pal)
     private val markdown = MarkdownRenderer(ui)
@@ -132,7 +133,9 @@ class AiSummaryBottomSheet(
         override fun onRestoreUserInput(text: String) = handleRestoreUserInput(text)
         override fun onNeedApiKey() = handleNeedApiKey()
     }
-    private val controller = ChatSessionController(activity, linkId, data, sessionHost)
+    private lateinit var controller: ChatSessionController
+
+    private fun isGenerating(): Boolean = ::controller.isInitialized && controller.generating
 
     private val dialog = object : Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar) {
         @Suppress("OVERRIDE_DEPRECATION")
@@ -176,6 +179,7 @@ class AiSummaryBottomSheet(
 
         dismissCurrent()
 
+        controller = ChatSessionController.acquire(activity, linkId, initialData)
         val root = createView()
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.setContentView(root)
@@ -216,7 +220,9 @@ class AiSummaryBottomSheet(
             if (activity.isFinishing || activity.isDestroyed) {
                 HeyboxSettingsDialog.dismissForActivity(activity)
             }
-            controller.destroy()
+            if (::controller.isInitialized) {
+                controller.detachHost(sessionHost)
+            }
         }
 
         val listener = object : ViewTreeObserver.OnPreDrawListener {
@@ -243,6 +249,7 @@ class AiSummaryBottomSheet(
             activeDialogRef = WeakReference(dialog)
             activeOwnerRef = WeakReference(activity)
             activeSheetRef = WeakReference(this)
+            controller.attachHost(sessionHost)
             controller.loadSessionIntoView()
         } catch (e: Throwable) {
             Log.e(TAG, "dialog.show failed", e)
@@ -250,7 +257,9 @@ class AiSummaryBottomSheet(
                 if (::sheetView.isInitialized) sheetView.viewTreeObserver.removeOnPreDrawListener(l)
             }
             preDrawListener = null
-            controller.destroy()
+            if (::controller.isInitialized) {
+                controller.detachHost(sessionHost)
+            }
             activeDialogRef.clear()
             activeOwnerRef.clear()
             activeSheetRef.clear()

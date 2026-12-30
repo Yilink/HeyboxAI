@@ -213,4 +213,23 @@ class HtmlJsonAndRepositoryTest {
         val rateLimitBreaker = RequestGuard.Breaker(maxConsecutiveFailures = 3)
         assertTrue(rateLimitBreaker.onFailure(RuntimeException("HTTP 429")))
     }
+
+    @Test
+    fun totalCommentCountExtractedFromNestedStatsJsonAndInteractStatsModel() {
+        HeyboxDataRepository.onNetworkResponse(
+            "https://api.xiaoheihe.cn/bbs/app/link/tree?link_id=777888&page=1",
+            """{"result":{"link_id":"777888","link":{"title":"测试贴","stats":{"comment_num":128}}}}"""
+        )
+        assertEquals(128, HeyboxDataRepository.getPost("777888")?.totalComments)
+
+        val fakeStats = object {
+            @Suppress("unused")
+            fun getCommentCnt(): Int = 42
+        }
+        val fakeModel = object {
+            @Suppress("unused")
+            fun getInteractStats(): Any = fakeStats
+        }
+        assertEquals(42, HostPostReflector.extractTotalCommentCount(fakeModel))
+    }
 }

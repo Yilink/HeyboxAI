@@ -219,12 +219,15 @@ internal object HostPostReflector {
     fun extractTotalCommentCount(model: Any?): Int {
         if (model == null) return 0
         try {
+            val interactStats = invokeZeroArg(model, "getInteractStats")
+                ?: invokeZeroArg(model, "getStats")
             val commentSection = invokeZeroArg(model, "getCommentSection")
-            val targets = listOfNotNull(commentSection, model)
+            val targets = listOfNotNull(interactStats, commentSection, model)
             for (t in targets) {
                 for ((lowerName, m) in zeroArgMethodsLower(t.javaClass)) {
-                    if (lowerName.contains("commentcount") || lowerName.contains("commentnum") ||
-                        lowerName.contains("replynum") || lowerName.contains("totalcomment")
+                    if (lowerName.contains("commentcnt") || lowerName.contains("commentcount") ||
+                        lowerName.contains("commentnum") || lowerName.contains("replynum") ||
+                        lowerName.contains("totalcomment")
                     ) {
                         val v = runCatching { m.invoke(t) }.getOrNull()
                         if (v is Number && v.toInt() > 0) return v.toInt()

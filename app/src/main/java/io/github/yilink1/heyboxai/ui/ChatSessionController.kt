@@ -204,12 +204,11 @@ internal class ChatSessionController(
 
     fun showWelcomeState() {
         val titleText = currentData.title.ifBlank { "本帖讨论" }
-        val commentInfo = if (currentData.postTotalComments > 0) " (共 ${currentData.postTotalComments} 条讨论)" else ""
         val welcome = if (config.apiKey.isBlank() && isRemoteAuthRequired(config.baseUrl)) {
-            "已载入《$titleText》$commentInfo。\n\n首次使用请点击右上角「设置」配置服务商与 API Key，即可开始帖子总结与追问。"
+            "已载入《$titleText》。\n\n首次使用请点击右上角「设置」配置服务商与 API Key，即可开始帖子总结与追问。"
         } else {
-            val visionHint = if (config.visionEnabled) "（已开启看图模式）" else ""
-            "已载入《$titleText》$commentInfo$visionHint。点击下方快捷指令或直接输入问题，AI 将为你分析答疑。"
+            val visionSuffix = if (config.visionEnabled) "（已开启看图）" else ""
+            "已载入《$titleText》$visionSuffix。可点击下方快捷指令，或直接围绕本帖提问。"
         }
         val session = currentSession
         session.messages.clear()

@@ -473,9 +473,12 @@ object HeyboxDataRepository {
 
         val userObj = linkObj.obj("user") ?: result.obj("user")
         val author = userObj?.str("username").orEmpty()
-        val totalComments = linkObj.intVal("comments_num", "reply_num", "comment_num", "comment_count")
-            .takeIf { it > 0 }
-            ?: result.intVal("comments_num", "reply_num", "comment_num", "comment_count")
+        val linkStatsObj = linkObj.obj("stats") ?: result.obj("stats")
+        val totalComments = linkStatsObj?.intVal("comment_num", "comments_num", "comment_cnt", "comment_count", "reply_num")
+            ?.takeIf { it > 0 }
+            ?: linkObj.intVal("comments_num", "reply_num", "comment_num", "comment_cnt", "comment_count")
+                .takeIf { it > 0 }
+            ?: result.intVal("comments_num", "reply_num", "comment_num", "comment_cnt", "comment_count")
 
         val pageUrl = linkObj.str("web_url")
             .ifBlank { linkObj.str("page_url") }
@@ -486,7 +489,7 @@ object HeyboxDataRepository {
             .ifBlank { result.str("page_url") }
             .ifBlank { result.str("url") }
 
-        if (linkId.isNotBlank() && (title.isNotBlank() || content.isNotBlank() || pageUrl.isNotBlank() || postImages.isNotEmpty())) {
+        if (linkId.isNotBlank() && (title.isNotBlank() || content.isNotBlank() || pageUrl.isNotBlank() || postImages.isNotEmpty() || totalComments > 0)) {
             val cachedPost = synchronized(postCache) {
                 val existing = postCache.get(linkId)
                 val mergedContent = when {

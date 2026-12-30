@@ -236,7 +236,9 @@ class HeyboxHookModule : XposedModule() {
                                                 HeyboxSettingsDialog.onActivityConfigChanged(act)
                                                 AiSummaryBottomSheet.onActivityConfigChanged(act)
                                                 val decorView = act.window?.decorView as? ViewGroup
-                                                decorView?.findViewWithTag<View>(BTN_TAG)?.let { decorView.removeView(it) }
+                                                decorView?.findViewWithTag<View>(BTN_TAG)?.let { btn ->
+                                                    (btn.parent as? ViewGroup)?.removeView(btn)
+                                                }
                                                 if (hiddenButtonActivities[act] != true) {
                                                     injectAiButton(act)
                                                 }
@@ -434,6 +436,9 @@ class HeyboxHookModule : XposedModule() {
                 paint.isFakeBoldText = true
                 background = btnBg
                 isClickable = true
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    isForceDarkAllowed = false
+                }
                 contentDescription = "打开 AI 帖子总结"
             }
 
@@ -441,6 +446,17 @@ class HeyboxHookModule : XposedModule() {
             aiBtn.setOnLongClickListener {
                 showButtonMenu(activity, decorView)
                 true
+            }
+
+            // 优先挂载到帖子页自身 TitleBar 的右侧按钮容器，原生跟随 SmartSwipe 侧滑与小窗缩放，绝不覆盖作者主页搜索按钮
+            val titleRightContainer = findPostTitleBarRightContainer(decorView)
+            if (titleRightContainer != null) {
+                val lp = LinearLayout.LayoutParams(btnW, btnH).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    marginEnd = dp(2)
+                }
+                titleRightContainer.addView(aiBtn, 0, lp)
+                return@post
             }
 
             val lp = FrameLayout.LayoutParams(btnW, btnH).apply {
@@ -462,6 +478,88 @@ class HeyboxHookModule : XposedModule() {
                 }
             }, 450)
         }
+    }
+
+    /**
+     * 定位帖子页自身（排除 SmartSwipeWrapper 侧滑作者主页抽屉）顶栏 TitleBar 的右侧按钮容器（button_right）。
+     */
+    private fun findPostTitleBarRightContainer(decorView: ViewGroup): LinearLayout? {
+        val searchRoot = findPostPageContentRoot(decorView) ?: decorView
+        val titleBar = findFirstVisibleTitleBar(searchRoot) ?: return null
+        return findRightActionContainerInTitleBar(titleBar)
+    }
+
+    private fun findPostPageContentRoot(decorView: ViewGroup): ViewGroup? {
+        val swipeWrapper = findViewByClassNameContains(decorView, "SmartSwipeWrapper") as? ViewGroup ?: return null
+        var fallbackCandidate: ViewGroup? = null
+        for (i in 0 until swipeWrapper.childCount) {
+            val child = swipeWrapper.getChildAt(i) as? ViewGroup ?: continue
+            val entryName = runCatching {
+                if (child.id != View.NO_ID) child.resources.getResourceEntryName(child.id) else ""
+            }.getOrDefault("")
+            // 作者主页侧滑抽屉为 base_fragment_container，帖子正文页容器为 root
+            if (entryName == "base_fragment_container") continue
+            if (entryName == "root") return child
+            if (findViewByClassNameContains(child, "SlideViewPager") != null ||
+                findViewByClassNameContains(child, "BottomEditorBar") != null
+            ) {
+                return child
+            }
+            if (child.visibility == View.VISIBLE && fallbackCandidate == null) {
+                fallbackCandidate = child
+            }
+        }
+        return fallbackCandidate
+    }
+
+    private fun findViewByClassNameContains(root: View, keyword: String): View? {
+        if (root.javaClass.name.contains(keyword)) return root
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findViewByClassNameContains(root.getChildAt(i), keyword)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun findFirstVisibleTitleBar(root: View): ViewGroup? {
+        if (root.visibility != View.VISIBLE) return null
+        if (root is ViewGroup && root.javaClass.name.endsWith(".TitleBar")) {
+            return root
+        }
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                findFirstVisibleTitleBar(root.getChildAt(i))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun findRightActionContainerInTitleBar(titleBar: ViewGroup): LinearLayout? {
+        var fallback: LinearLayout? = null
+        fun scan(v: View): LinearLayout? {
+            if (v.visibility != View.VISIBLE) return null
+            if (v is LinearLayout && v.orientation == LinearLayout.HORIZONTAL) {
+                val entryName = runCatching {
+                    if (v.id != View.NO_ID) v.resources.getResourceEntryName(v.id) else ""
+                }.getOrDefault("")
+                if (entryName == "button_right") return v
+                val lp = v.layoutParams
+                if (lp is android.widget.RelativeLayout.LayoutParams &&
+                    (lp.rules[android.widget.RelativeLayout.ALIGN_PARENT_RIGHT] != 0 ||
+                        lp.rules[android.widget.RelativeLayout.ALIGN_PARENT_END] != 0)
+                ) {
+                    fallback = v
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    scan(v.getChildAt(i))?.let { return it }
+                }
+            }
+            return null
+        }
+        return scan(titleBar) ?: fallback
     }
 
     /**
@@ -583,7 +681,9 @@ class HeyboxHookModule : XposedModule() {
             setOnClickListener {
                 d.dismiss()
                 hiddenButtonActivities[activity] = true
-                decorView.findViewWithTag<View>(BTN_TAG)?.let { decorView.removeView(it) }
+                decorView.findViewWithTag<View>(BTN_TAG)?.let { btn ->
+                    (btn.parent as? ViewGroup)?.removeView(btn)
+                }
             }
         })
 

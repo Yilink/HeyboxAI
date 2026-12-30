@@ -3612,16 +3612,20 @@ class HeyboxSettingsDialog private constructor(
                             }
                         }
                     ),
-                    infoItem("开源仓库", "Yilink/HeyboxAI") {
-                        try {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiConfig.REPO_URL)).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    infoItem(
+                        label = "开源仓库",
+                        value = "Yilink/HeyboxAI",
+                        onClick = {
+                            try {
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(AiConfig.REPO_URL)).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                activity.startActivity(intent)
+                            } catch (_: Throwable) {
+                                showToast("无法打开浏览器")
                             }
-                            activity.startActivity(intent)
-                        } catch (_: Throwable) {
-                            showToast("无法打开浏览器")
                         }
-                    },
+                    ),
                     infoItem("开源协议", "GPL-3.0")
                 )
             )

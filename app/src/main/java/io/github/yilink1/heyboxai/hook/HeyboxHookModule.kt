@@ -548,11 +548,13 @@ class HeyboxHookModule : XposedModule() {
         if (binding.running == running && (!running || binding.pulseAnim != null)) return
         binding.running = running
         val radiusPx = 14f * binding.density
+        val strokePx = (1f * binding.density).toInt().coerceAtLeast(1)
         val bg = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = radiusPx
             if (running) {
-                setColor(if (binding.isDark) 0xFFECECEE.toInt() else 0xFF1F1F1F.toInt())
+                setColor(if (binding.isDark) 0xFF253344.toInt() else 0xFFEBF3FC.toInt())
+                setStroke(strokePx, if (binding.isDark) 0xFF3D5370.toInt() else 0xFFB8D7FA.toInt())
             } else {
                 setColor(Color.parseColor(if (binding.isDark) "#25272B" else "#F2F3F5"))
             }
@@ -560,7 +562,7 @@ class HeyboxHookModule : XposedModule() {
         binding.btn.background = bg
         binding.btn.setTextColor(
             if (running) {
-                if (binding.isDark) 0xFF16171A.toInt() else 0xFFFFFFFF.toInt()
+                if (binding.isDark) 0xFF89B9F8.toInt() else 0xFF2B64B3.toInt()
             } else {
                 Color.parseColor(if (binding.isDark) "#ECECEE" else "#1F1F1F")
             }
